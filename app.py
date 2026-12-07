@@ -772,7 +772,7 @@ def admin_view():
                             try:
                                 if hasattr(client, "auth"):
                                     client.cookie = None
-                                client.login()
+                                client.login(force=True)
                                 st.success(f"Logged in and found {len(client.phonebook_dns())} phone book(s).")
                                 st.session_state["status_gen"] = st.session_state.get("status_gen", 0) + 1
                             except Exception as e:
