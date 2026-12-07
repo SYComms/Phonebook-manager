@@ -18,7 +18,7 @@ import pandas as pd
 import streamlit as st
 
 import phonebook as pb
-from ucm import BASE_DN, PROTECTED_DNS, MockUCM, UCMClient, UCMError, dn_for
+from ucm import BASE_DN, PROTECTED_DNS, VERSION, MockUCM, UCMClient, UCMError, dn_for
 
 st.set_page_config(page_title="Phone Book Manager", page_icon="📇", layout="wide")
 
@@ -173,9 +173,15 @@ MOCK = bool(cfg("ucm", "mock", False))
 AUTO_APPLY = bool(cfg("ucm", "auto_apply", True))
 
 
-@st.cache_resource(show_spinner=False)
 def get_client():
-    if MOCK:
+    # Cache keyed on the settings, so changing Secrets always builds a fresh connection
+    return _make_client(MOCK, cfg("ucm", "url"), cfg("ucm", "username", ""), cfg("ucm", "password", ""),
+                        cfg("ucm", "endpoint"), cfg("ucm", "mode"), bool(cfg("ucm", "verify_tls", False)))
+
+
+@st.cache_resource(show_spinner=False)
+def _make_client(mock, url, username, password, endpoint, mode, verify_tls):
+    if mock:
         m = MockUCM()
         # demo data so the app has something to show
         for slug, t in tenants().items():
@@ -189,17 +195,10 @@ def get_client():
                 ]:
                     m.add_contact(dn, {**{f: "" for f in pb.FIELDS}, **c})
         return m
-    url = cfg("ucm", "url")
     if not url:
         return None
-    return UCMClient(
-        base_url=url,
-        username=cfg("ucm", "username", ""),
-        password=cfg("ucm", "password", ""),
-        endpoint=cfg("ucm", "endpoint"),
-        mode=cfg("ucm", "mode"),
-        verify_tls=bool(cfg("ucm", "verify_tls", False)),
-    )
+    return UCMClient(base_url=url, username=username, password=password,
+                     endpoint=endpoint, mode=mode, verify_tls=verify_tls)
 
 
 # ============================================================ passwords
@@ -657,7 +656,7 @@ def admin_view():
         with st.container(key="card-pbx"):
             section_header("04", "PBX connection", "Check the app can log in and see the phone books")
             ep = getattr(client, "endpoint", None)
-            st.caption(f"Endpoint: {ep.mode.upper()} {ep.url}" if ep else "Not connected yet – the app will try the usual Grandstream API addresses.")
+            st.caption((f"Endpoint: {ep.mode.upper()} {ep.url}" if ep else "Not connected yet.") + f" · App version {VERSION}")
             c1, c2 = st.columns(2)
             with c1:
                 if st.button("Test connection", type="primary", disabled=client is None, **FULL_WIDTH):
