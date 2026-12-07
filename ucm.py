@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "1.2 (web login)"
+VERSION = "1.3 (web login)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -93,6 +93,8 @@ class UCMClient:
         self.endpoint: Endpoint | None = Endpoint(mode or "api", endpoint) if endpoint else None
         self.lock = threading.RLock()
         self.last_probe: list[str] = []
+        self.auth: dict = {}
+        self.last_http = None
 
     # ------------------------------------------------------------ transport
     def _send(self, ep: Endpoint, payload: dict) -> dict:
@@ -100,15 +102,23 @@ class UCMClient:
         if ep.mode == "api":
             r = self.http.post(ep.url, json={"request": payload}, verify=self.verify, timeout=self.timeout)
         else:
-            headers = {"Cookie": f"session-identify={payload['cookie']}"} if payload.get("cookie") else {}
+            headers = {}
+            # Only hand-set a cookie header if the PBX didn't give us real HTTP cookies
+            if payload.get("cookie") and not len(self.http.cookies):
+                headers["Cookie"] = f"session-identify={payload['cookie']}"
             r = self.http.post(ep.url, data=payload, headers=headers, verify=self.verify, timeout=self.timeout)
         r.raise_for_status()
+        self.last_http = r
         try:
             return r.json()
         except ValueError:
             raise UCMError(f"PBX returned non-JSON from {ep.url} (HTTP {r.status_code})")
 
-    def _login_on(self, ep: Endpoint) -> str:
+    SESSION_KEYS = ("cookie", "session_name", "session", "sid", "session_id")
+
+    def _login_on(self, ep: Endpoint) -> dict:
+        """Returns the extra parameters every later request needs (e.g. {"cookie": ...})."""
+        self.http.cookies.clear()
         ch = self._send(ep, {"action": "challenge", "user": self.username, "version": "1.0"})
         if ch.get("status") != 0:
             raise UCMError(f"challenge failed: {self._explain(ch.get('status'))}", ch.get("status"))
@@ -119,10 +129,19 @@ class UCMClient:
         lg = self._send(ep, {"action": "login", "user": self.username, "token": token})
         if lg.get("status") != 0:
             raise UCMError(f"login failed: {self._explain(lg.get('status'))}", lg.get("status"))
-        cookie = (lg.get("response") or {}).get("cookie")
-        if not cookie:
-            raise UCMError("login returned no session cookie")
-        return cookie
+        resp = lg.get("response") or {}
+        if isinstance(resp, dict) and resp.get("need_mfa") == "yes":
+            raise UCMError("login needs two-factor (MFA) for this user – use a user without MFA")
+        auth = {k: str(resp[k]) for k in self.SESSION_KEYS if isinstance(resp, dict) and resp.get(k)}
+        for k in self.SESSION_KEYS:  # sometimes it sits at the top level
+            if lg.get(k) and k not in auth:
+                auth[k] = str(lg[k])
+        if not auth and not len(self.http.cookies):
+            keys = ", ".join(resp.keys()) if isinstance(resp, dict) else type(resp).__name__
+            raise UCMError(f"logged in but no session found. Reply fields: [{keys}] · "
+                           f"top-level: [{', '.join(lg.keys())}] · "
+                           f"Set-Cookie names: [{', '.join(self.last_http.cookies.keys())}]")
+        return auth
 
     def login(self) -> Endpoint:
         with self.lock:
@@ -131,19 +150,20 @@ class UCMClient:
             last_err = None
             for ep in tries:
                 try:
-                    cookie = self._login_on(ep)
+                    auth = self._login_on(ep)
                     # Logging in isn't enough: the official API user can't manage phonebooks (status -47),
                     # so prove we can list them before settling on this endpoint.
-                    probe = self._send(ep, {"action": "listPhonebookDn", "cookie": cookie, "options": "dn"})
+                    probe = self._send(ep, {"action": "listPhonebookDn", "options": "dn", **auth})
                     if probe.get("status") != 0:
-                        raise UCMError(f"logged in, but listPhonebookDn gave {self._explain(probe.get('status'))}",
-                                       probe.get("status"))
-                    self.cookie, self.endpoint = cookie, ep
-                    self.last_probe.append(f"✔ {ep.mode.upper()} {ep.url}")
+                        raise UCMError(f"logged in (session via {', '.join(auth) or 'http cookie'}), but "
+                                       f"listPhonebookDn gave {self._explain(probe.get('status'))}", probe.get("status"))
+                    self.auth, self.endpoint = auth, ep
+                    self.cookie = "ok"
+                    self.last_probe.append(f"✔ {ep.mode.upper()} {ep.url} (session via {', '.join(auth) or 'http cookie'})")
                     return ep
                 except (requests.RequestException, UCMError) as e:
                     last_err = e
-                    self.last_probe.append(f"✘ {ep.mode.upper()} {ep.url} – {str(e)[:140]}")
+                    self.last_probe.append(f"✘ {ep.mode.upper()} {ep.url} – {str(e)[:300]}")
             raise UCMError(f"Could not log in to the PBX. Last error: {last_err}")
 
     def call(self, action: str, **params) -> dict:
@@ -151,7 +171,7 @@ class UCMClient:
             for attempt in (1, 2):
                 if not self.cookie or not self.endpoint:
                     self.login()
-                payload = {"action": action, "cookie": self.cookie, **params}
+                payload = {"action": action, **params, **self.auth}
                 res = self._send(self.endpoint, payload)
                 status = res.get("status")
                 if status in (-6, -7) and attempt == 1:  # session expired -> re-login once
