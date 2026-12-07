@@ -235,11 +235,11 @@ def get_client(pid):
     endpoint = p.get("endpoint") or (url.rstrip("/") + "/ucm/cgi" if url else None)
     # Cache keyed on the settings, so changing Secrets always builds a fresh connection
     return _make_client(pid, bool(p.get("mock", False)), url, p.get("username", ""), p.get("password", ""),
-                        endpoint, p.get("mode", "cgi"), bool(p.get("verify_tls", False)))
+                        endpoint, p.get("mode", "cgi"), bool(p.get("verify_tls", False)), VERSION)
 
 
 @st.cache_resource(show_spinner=False)
-def _make_client(pid, mock, url, username, password, endpoint, mode, verify_tls):
+def _make_client(pid, mock, url, username, password, endpoint, mode, verify_tls, _version):
     if mock:
         m = MockUCM()
         # demo data so the app has something to show
@@ -772,7 +772,12 @@ def admin_view():
                             try:
                                 if hasattr(client, "auth"):
                                     client.cookie = None
-                                client.login(force=True)
+                                try:
+                                    client.login(force=True)
+                                except TypeError:  # connection built by older code – rebuild it
+                                    _make_client.clear()
+                                    client = get_client(pid)
+                                    client.login(force=True)
                                 st.success(f"Logged in and found {len(client.phonebook_dns())} phone book(s).")
                                 st.session_state["status_gen"] = st.session_state.get("status_gen", 0) + 1
                             except Exception as e:
