@@ -521,6 +521,12 @@ def tenant_view(slug: str, as_admin=False):
                 st.session_state["ed_gen"] = st.session_state.get("ed_gen", 0) + 1
                 st.rerun()
 
+    # ---------------------------------------------------- 04 phone setup
+    with st.container(key="card-setup"):
+        section_header("04", "Set up your phones", "The settings that point your desk phones at this phone book")
+        with st.expander("Show phone settings", expanded=False):
+            phone_setup_panel(slug, admin=as_admin, key=f"tv::{slug}")
+
     # hero last so the stepper reflects this run
     steps = [("Prepare", "done" if pending or result else "active"),
              ("Review", "done" if result and not pending else ("active" if pending else "")),
@@ -590,6 +596,74 @@ def pbx_status(pid):
     p = pbxs().get(pid, {})
     return _pbx_status(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
                              st.session_state.get("status_gen", 0)))
+
+
+def phone_setup_panel(slug: str, admin: bool, key: str):
+    """Yealink / Grandstream LDAP settings for one customer. Customers never see the LDAP password."""
+    t = tenants().get(slug, {})
+    pid = tenant_pbx(slug)
+    s = ldap_settings(t.get("phonebook", slug), pid)
+    label = t.get("name", slug)
+    if admin:
+        st.caption(f"Phone system: {pbx_label(pid)}")
+        show_pw = st.toggle("Show LDAP password", value=False, key=f"{key}::pw") if s["password"] else False
+        pw_txt = s["password"] if show_pw else ("•••••••• (LDAP root password)" if s["password"]
+                                                else "LDAP Root Password from this PBX's LDAP Server page")
+        pw_copy = s["password"] if show_pw else "<LDAP password>"
+    else:
+        show_pw = False
+        pw_txt = f"Set by {BRAND} support – {cfg('app', 'support', 'support@sycomms.co.uk')}"
+        pw_copy = f"(ask {BRAND} support)"
+    yealink = [
+        ("LDAP Enable", "ON"), ("LDAP Label", label),
+        ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
+        ("LDAP TLS Mode", s["tls"]), ("LDAP Server Address", s["host"]), ("Port", s["port"]),
+        ("LDAP Username", s["user"]), ("LDAP Password", pw_txt), ("LDAP Base", s["base"]),
+        ("Max Hits", "50"), ("LDAP Name Attributes", s["name_attr"]),
+        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Display Name", s["display"]),
+        ("Protocol", "Version 3"), ("LDAP Lookup for Incoming Call", "ON"),
+    ]
+    grandstream = [
+        ("Connection Mode", s["tls"]), ("Server Address", s["host"]), ("Port", s["port"]),
+        ("Base DN", s["base"]), ("User Name", s["user"]), ("Password", pw_txt),
+        ("LDAP Number Filter", s["number_filter"]), ("LDAP Name Filter", s["name_filter"]),
+        ("LDAP Version", "Version 3"), ("LDAP Name Attributes", s["name_attr"]),
+        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Displaying Name Attributes", "CallerIDName"),
+        ("Max Hits", "50"), ("LDAP Lookup for Incoming Call", "Yes"),
+    ]
+
+    def as_text(rows):
+        return "\n".join(f"{k}: {pw_copy if k in ('LDAP Password', 'Password') else v}" for k, v in rows)
+
+    ty, tg = st.tabs(["Yealink", "Grandstream (GRP26 / DP720)"])
+    with ty:
+        st.caption("On the phone's web page: **Directory → LDAP**. Fill in these fields, leave anything else as it is, press Confirm.")
+        settings_table(yealink)
+        st.caption("Then **Directory → Settings**: move LDAP into the enabled Directory list and into *Search Source List in Dialing*.")
+        with st.expander("Copy all as text"):
+            st.code(as_text(yealink), language="text")
+        if admin:
+            with st.expander("Yealink auto-provisioning (.cfg) lines"):
+                st.code("\n".join([
+                    "ldap.enable = 1", f"ldap.name_filter = {s['name_filter']}", f"ldap.number_filter = {s['number_filter']}",
+                    f"ldap.tls_mode = {1 if str(s['tls']).upper() == 'LDAPS' else 0}", f"ldap.host = {s['host']}", f"ldap.port = {s['port']}",
+                    f"ldap.base = {s['base']}", f"ldap.user = {s['user']}", f"ldap.password = {pw_copy}",
+                    "ldap.max_hits = 50", f"ldap.name_attr = {s['name_attr']}", f"ldap.numb_attr = {s['number_attr']}",
+                    f"ldap.display_name = {s['display']}", "ldap.version = 3", "ldap.call_in_lookup = 1", "ldap.ldap_sort = 1",
+                ]), language="ini")
+    with tg:
+        st.caption("On the phone's web page: **Phonebook → LDAP** (DP720: on the DP750/752 base station). Fill in these fields and Save & Apply.")
+        settings_table(grandstream)
+        with st.expander("Copy all as text"):
+            st.code(as_text(grandstream), language="text")
+    if admin:
+        render_html('<div class="pe-note">The <b>Base</b> keeps customers apart – each phone only searches its own '
+                    '<code>ou=…</code>. Never give a customer\'s phone <code>dc=pbx,dc=com</code> or <code>ou=pbx</code> '
+                    '(that shows every tenant). The LDAP password is the PBX\'s master LDAP login – it is never shown in '
+                    'the customer portal. Phones on the PBX\'s own LAN can use its LAN address instead.</div>')
+    else:
+        render_html(f'<div class="pe-note">Searching on the phone: Directory → <b>{esc(label)}</b> → type part of a name, '
+                    'company or number. Incoming calls from numbers in your phone book show the contact\'s name.</div>')
 
 
 def admin_view():
@@ -674,17 +748,18 @@ def admin_view():
                 valid = bool(re.fullmatch(r"[a-z0-9]{2,24}", login or "")) and login not in ("admin", "pbx")
                 if login and not valid:
                     st.warning("Use 2–24 lowercase letters/numbers (not 'admin' or 'pbx').")
-                existing = dn_for(login) in status[pid][1] if login else False
-                if login and existing:
-                    st.info(f"That phone book already exists on this PBX ({status[pid][1][dn_for(login)]} contacts) – it'll be linked, nothing is deleted.")
+                match = next((d for d in status[pid][1] if login and d.lower() == dn_for(login).lower()), None)
+                book = match.split(",")[0][3:] if match else login   # keep the PBX's own spelling, e.g. AQM
+                if match:
+                    st.info(f"That phone book already exists on this PBX as {match} ({status[pid][1][match]} contacts) – it'll be linked, nothing is deleted.")
                 if login in ts:
                     st.info("This login already exists – this will give them a new password.")
                 if st.button("Create / link phone book & generate login", type="primary",
                              disabled=not (name and valid) or not status[pid][0]):
                     try:
-                        created = get_client(pid).ensure_phonebook(login)
+                        created = get_client(pid).ensure_phonebook(book)
                         pw = generate_password()
-                        st.session_state["new_tenant"] = {"name": name, "login": login, "pw": pw, "pbx": pid,
+                        st.session_state["new_tenant"] = {"name": name, "login": login, "book": book, "pw": pw, "pbx": pid,
                                                           "hash": hash_password(pw), "created": created}
                         st.session_state["status_gen"] = st.session_state.get("status_gen", 0) + 1
                     except Exception as e:
@@ -695,7 +770,7 @@ def admin_view():
                                + "Two last steps:")
                     st.markdown("**1. Add this to the end of your app's Secrets** (Streamlit Cloud → app → Settings → Secrets), then save:")
                     st.code(f'[tenants.{nt["login"]}]\nname = {toml_str(nt["name"].replace(chr(34), ""))}\npbx = "{nt["pbx"]}"\n'
-                            f'phonebook = "{nt["login"]}"\npassword_hash = "{nt["hash"]}"', language="toml")
+                            f'phonebook = "{nt.get("book", nt["login"])}"\npassword_hash = "{nt["hash"]}"', language="toml")
                     st.markdown("**2. Send the customer their login** (the password is only shown here once):")
                     st.code(f"Phone Book Manager: {cfg('app', 'url', '<your app link>')}\nUsername: {nt['login']}\nPassword: {nt['pw']}", language="text")
                     if st.button("Done – clear this"):
@@ -710,45 +785,7 @@ def admin_view():
                 st.caption("Add a customer first.")
             else:
                 pick = st.selectbox("Customer", list(ts), format_func=lambda s: f"{ts[s].get('name', s)} ({s})", key="ps_pick")
-                pid = tenant_pbx(pick)
-                s = ldap_settings(ts[pick].get("phonebook", pick), pid)
-                st.caption(f"Phone system: {pbx_label(pid)}")
-                show_pw = st.toggle("Show LDAP password", value=False) if s["password"] else False
-                pw_txt = s["password"] if show_pw else ("•••••••• (LDAP root password)" if s["password"]
-                                                        else "LDAP Root Password from this PBX's LDAP Server page")
-                y, g = st.columns(2)
-                with y:
-                    st.markdown("**Yealink** · Directory → LDAP")
-                    settings_table([
-                        ("LDAP Enable", "ON"), ("LDAP Label", ts[pick].get("name", pick)),
-                        ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
-                        ("LDAP TLS Mode", s["tls"]), ("LDAP Server Address", s["host"]), ("Port", s["port"]),
-                        ("LDAP Username", s["user"]), ("LDAP Password", pw_txt), ("LDAP Base", s["base"]),
-                        ("Max Hits", "50"), ("LDAP Name Attributes", s["name_attr"]),
-                        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Display Name", s["display"]),
-                        ("Protocol", "Version 3"), ("LDAP Lookup for Incoming Call", "ON"),
-                    ])
-                with g:
-                    st.markdown("**Grandstream GRP26 / DP720** · Phonebook → LDAP")
-                    settings_table([
-                        ("Connection Mode", s["tls"]), ("Server Address", s["host"]), ("Port", s["port"]),
-                        ("Base DN", s["base"]), ("User Name", s["user"]), ("Password", pw_txt),
-                        ("LDAP Number Filter", s["number_filter"]), ("LDAP Name Filter", s["name_filter"]),
-                        ("LDAP Version", "Version 3"), ("LDAP Name Attributes", s["name_attr"]),
-                        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Displaying Name Attributes", "CallerIDName"),
-                        ("Max Hits", "50"), ("LDAP Lookup for Incoming Call", "Yes"),
-                    ])
-                with st.expander("Yealink auto-provisioning (.cfg) lines"):
-                    st.code("\n".join([
-                        "ldap.enable = 1", f"ldap.name_filter = {s['name_filter']}", f"ldap.number_filter = {s['number_filter']}",
-                        f"ldap.tls_mode = {1 if str(s['tls']).upper() == 'LDAPS' else 0}", f"ldap.host = {s['host']}", f"ldap.port = {s['port']}",
-                        f"ldap.base = {s['base']}", f"ldap.user = {s['user']}", f"ldap.password = {s['password'] if show_pw else '<LDAP password>'}",
-                        "ldap.max_hits = 50", f"ldap.name_attr = {s['name_attr']}", f"ldap.numb_attr = {s['number_attr']}",
-                        f"ldap.display_name = {s['display']}", "ldap.version = 3", "ldap.call_in_lookup = 1", "ldap.ldap_sort = 1",
-                    ]), language="ini")
-                render_html('<div class="pe-note">The <b>Base</b> keeps customers apart – each phone only searches its own '
-                            '<code>ou=…</code>. Never give a customer\'s phone <code>dc=pbx,dc=com</code> or <code>ou=pbx</code> '
-                            '(that shows every tenant). Phones on the PBX\'s own LAN can use its LAN address instead.</div>')
+                phone_setup_panel(pick, admin=True, key="admin_ps")
 
     # ---------------------------------------------------- phone systems
     with tab_x:
