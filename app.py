@@ -275,9 +275,19 @@ def support_line(b: dict) -> str:
     return " · ".join(x for x in (b.get("email"), b.get("phone")) if x)
 
 
+APP_URL = "https://phonebook-manager-wuw8fyefcptrytymdob7ir.streamlit.app/"
+
+
+def app_url() -> str:
+    """Secrets [app] url if it's been set to a real address, otherwise the live app address."""
+    u = str(cfg("app", "url", "") or "").strip()
+    if not u or "your-app" in u or "<" in u or "example" in u:
+        u = APP_URL
+    return u.rstrip("/") + "/"
+
+
 def login_link(brand_key: str) -> str:
-    base = cfg("app", "url", "<your app link>").rstrip("/")
-    return base if brand_key == "sycomms" else f"{base}/?brand={brand_key}"
+    return app_url() if brand_key == "sycomms" else f"{app_url()}?brand={brand_key}"
 
 
 def pbxs() -> dict:
@@ -796,7 +806,7 @@ def _login_card(info):
     st.success(info["title"])
     st.markdown("**Send these to the customer** (the password is only shown now):" if info.get("customer", True)
                 else "**Give these to your colleague** (the password is only shown now):")
-    st.code(f"{info.get('brand_name', 'Phone Book Manager')} phone book: {info.get('link') or cfg('app', 'url', '<your app link>')}\n"
+    st.code(f"{info.get('brand_name', 'Phone Book Manager')} phone book: {info.get('link') or app_url()}\n"
             f"Username: {info['login']}\nPassword: {info['pw']}", language="text")
     if info.get("snippet"):
         st.markdown("**Add this to Secrets** (no data store set up yet), then save:")
