@@ -170,6 +170,12 @@ def cfg(section, key, default=None):
 
 BRAND = cfg("app", "brand", "SY Comms")
 
+DEFAULT_BRANDS = {
+    "sycomms": {"name": "SY Comms", "email": "support@sycomms.co.uk", "phone": "01743 667419"},
+    "syplus": {"name": "SY Plus", "email": "hello@syplus.co.uk", "phone": "0333 360 8280"},
+    "swcomms": {"name": "SW Telecoms", "email": "support@southwalestelecoms.co.uk", "phone": "01792 004407"},
+}
+
 
 # ------------------------------------------------------------ data store (phone systems / customers / staff)
 def store_settings() -> dict:
@@ -248,6 +254,30 @@ def tenants() -> dict:
 
 def staff() -> dict:
     return store_data()[0].get("staff", {})
+
+
+def brands() -> dict:
+    out = {k: dict(v) for k, v in DEFAULT_BRANDS.items()}
+    for k, v in (store_data()[0].get("brands") or {}).items():
+        out.setdefault(k, {}).update(v)
+    return out
+
+
+def brand_of(slug: str | None = None, key: str | None = None) -> dict:
+    """The brand a customer sees (falls back to SY Comms)."""
+    bs = brands()
+    if slug:
+        key = tenants().get(slug, {}).get("brand") or key
+    return {"key": key if key in bs else "sycomms", **bs.get(key if key in bs else "sycomms", DEFAULT_BRANDS["sycomms"])}
+
+
+def support_line(b: dict) -> str:
+    return " · ".join(x for x in (b.get("email"), b.get("phone")) if x)
+
+
+def login_link(brand_key: str) -> str:
+    base = cfg("app", "url", "<your app link>").rstrip("/")
+    return base if brand_key == "sycomms" else f"{base}/?brand={brand_key}"
 
 
 def pbxs() -> dict:
@@ -361,10 +391,15 @@ def slugify(name: str) -> str:
 
 # ============================================================ login
 def login_screen():
+    try:
+        qb = st.query_params.get("brand")
+    except Exception:
+        qb = None
+    b = brand_of(key=qb)
     _, mid, _ = st.columns([1, 1.1, 1])
     with mid:
         render_html(f'<div class="pe-login-head"><div class="pe-logo">{ICON_BOOK}</div>'
-                    f'<div class="t">Phone Book Manager</div><div class="s">Manage the contacts your {esc(BRAND)} desk phones can search</div></div>')
+                    f'<div class="t">Phone Book Manager</div><div class="s">Manage the contacts your {esc(b["name"])} desk phones can search</div></div>')
         with st.container(key="card-login"):
             locked_until = st.session_state.get("locked_until", 0)
             if time.time() < locked_until:
@@ -394,7 +429,7 @@ def login_screen():
                         st.session_state["locked_until"] = time.time() + 120
                         st.session_state["fails"] = 0
                     st.error("Username or password not recognised.")
-        st.caption(f"Need help? Contact {cfg('app', 'support', 'support@sycomms.co.uk')}")
+        st.caption(f"Need help? Contact {b['name']}: {support_line(b)}")
 
 
 # ============================================================ PBX helpers
@@ -603,26 +638,27 @@ def tenant_view(slug: str, as_admin=False):
     steps = [("Prepare", "done" if pending or result else "active"),
              ("Review", "done" if result and not pending else ("active" if pending else "")),
              ("Publish", "done" if result and not pending else "")]
-    hero(hero_slot, f"{name} · {'admin view' if as_admin else 'connected'}" if online else f"{name} · offline",
+    hero(hero_slot, f"{brand_of(slug)['name']} · {name} · {'admin view' if as_admin else 'connected'}" if online
+         else f"{brand_of(slug)['name']} · {name} · offline",
          "Your shared", "phone book", "Keep the contacts on your desk phones up to date – no support ticket needed.",
          steps, online)
 
     if not as_admin:
         with st.sidebar:
-            sidebar_brand()
+            sidebar_brand(brand_of(slug)["name"])
             render_html(f'<div class="pe-status">Company<b>{esc(name)}</b></div>'
                         f'<div class="pe-status">Phone system<b><span class="d{"" if online else " off"}"></span>{"Online" if online else "Offline"}</b></div>'
                         f'<div class="pe-status">Contacts<b>{len(contacts)}</b></div>')
             st.write("")
-            st.caption(f"Questions? {cfg('app', 'support', 'support@sycomms.co.uk')}")
+            st.caption(f"Questions? {brand_of(slug)['name']}: {support_line(brand_of(slug))}")
             if st.button("Log out", **FULL_WIDTH):
                 st.session_state.clear()
                 st.rerun()
 
 
-def sidebar_brand():
+def sidebar_brand(label=None):
     render_html(f'<div class="pe-brand"><div class="pe-logo">{ICON_BOOK}</div><div><div class="n">Phone Book Manager</div>'
-                f'<div class="tg">{esc(BRAND)}</div></div></div>')
+                f'<div class="tg">{esc(label or BRAND)}</div></div></div>')
 
 
 # ============================================================ admin view
@@ -687,8 +723,9 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
         pw_txt = pw_copy = s["password"]
     else:
         show_pw = False
-        pw_txt = f"Set by {BRAND} support – {cfg('app', 'support', 'support@sycomms.co.uk')}"
-        pw_copy = f"(ask {BRAND} support)"
+        b = brand_of(slug)
+        pw_txt = f"Set by {b['name']} support – {support_line(b)}"
+        pw_copy = f"(ask {b['name']} support)"
     yealink = [
         ("LDAP Enable", "ON"), ("LDAP Label", label),
         ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
@@ -759,7 +796,8 @@ def _login_card(info):
     st.success(info["title"])
     st.markdown("**Send these to the customer** (the password is only shown now):" if info.get("customer", True)
                 else "**Give these to your colleague** (the password is only shown now):")
-    st.code(f"Phone Book Manager: {cfg('app', 'url', '<your app link>')}\nUsername: {info['login']}\nPassword: {info['pw']}", language="text")
+    st.code(f"{info.get('brand_name', 'Phone Book Manager')} phone book: {info.get('link') or cfg('app', 'url', '<your app link>')}\n"
+            f"Username: {info['login']}\nPassword: {info['pw']}", language="text")
     if info.get("snippet"):
         st.markdown("**Add this to Secrets** (no data store set up yet), then save:")
         st.code(info["snippet"], language="toml")
@@ -848,7 +886,7 @@ def admin_view():
                     pid = tenant_pbx(slug)
                     dn = dn_for(t.get("phonebook", slug))
                     online, counts, _ = status.get(pid, (False, {}, ""))
-                    rows.append({"Customer": t.get("name", slug), "Login": slug,
+                    rows.append({"Customer": t.get("name", slug), "Login": slug, "Brand": brand_of(slug)["name"],
                                  "Phone system": ps.get(pid, {}).get("name", pid or "—"), "Phone book": dn,
                                  "On PBX": ("✅" if dn in counts else "❌ missing") if online else "? offline",
                                  "Contacts": counts.get(dn, 0), "Status": "Disabled" if t.get("disabled") else "Active",
@@ -868,7 +906,9 @@ def admin_view():
                         if st.button("Reset password", **FULL_WIDTH):
                             pw = generate_password()
                             save(lambda d: d["tenants"][pick].update(password_hash=hash_password(pw)), f"Reset password for {pick}")
-                            st.session_state["once_login"] = {"title": f"New password for {t.get('name', pick)}", "login": pick, "pw": pw}
+                            bb = brand_of(pick)
+                            st.session_state["once_login"] = {"title": f"New password for {t.get('name', pick)}", "login": pick, "pw": pw,
+                                                              "brand_name": bb["name"], "link": login_link(bb["key"])}
                             st.rerun()
                     with c2:
                         dis = bool(t.get("disabled"))
@@ -881,6 +921,17 @@ def admin_view():
                             save(lambda d: d["tenants"].pop(pick, None), f"Remove customer {pick}")
                             st.rerun()
                     st.caption("Removing a login never deletes their phone book on the PBX.")
+                    bs = brands()
+                    cb1, cb2 = columns([2, 1])
+                    with cb1:
+                        cur = brand_of(pick)["key"]
+                        nb = st.selectbox("Brand this customer sees", list(bs), index=list(bs).index(cur),
+                                          format_func=lambda k: bs[k]["name"], key=f"brand::{pick}")
+                    with cb2:
+                        if st.button("Change brand", disabled=nb == cur, **FULL_WIDTH):
+                            save(lambda d: d["tenants"][pick].update(brand=nb), f"Brand {pick} as {nb}")
+                            st.rerun()
+                    st.caption(f"Their login link: {login_link(brand_of(pick)['key'])}")
                 else:
                     st.caption("This customer is set in Secrets, so it's read-only here – use *Phone systems → Move everything from Secrets* to manage it in the app.")
                 _once("once_login", _login_card)
@@ -892,6 +943,22 @@ def admin_view():
                                + ", ".join(f"{d.split(',')[0][3:]} ({status[pid][1][d]})" for d in orphans)
                                + ". Use Add customer with that name to give them a login.")
 
+        with st.container(key="card-brands"):
+            section_header("B", "Brands", "The name and support contacts each customer sees")
+            bs = brands()
+            bdf = pd.DataFrame([{"Key": k, "Name": v.get("name", ""), "Support email": v.get("email", ""),
+                                 "Support phone": v.get("phone", "")} for k, v in bs.items()])
+            if stor:
+                edited_b = st.data_editor(bdf, hide_index=True, disabled=["Key"], key="brand_editor", **FULL_WIDTH)
+                st.caption("Edit names / contacts here. New brands: ask for the key to be added (it's part of the login link).")
+                if st.button("Save brands"):
+                    newb = {r["Key"]: {"name": r["Name"], "email": r["Support email"], "phone": r["Support phone"]}
+                            for _, r in edited_b.iterrows() if r["Key"]}
+                    save(lambda d: d.__setitem__("brands", newb), "Update brands")
+                    st.rerun()
+            else:
+                show_df(bdf)
+
     # ---------------------------------------------------- add customer
     with tabs["Add customer"]:
         with st.container(key="card-new"):
@@ -899,7 +966,13 @@ def admin_view():
             if not ps:
                 st.info("Add a phone system first on the Phone systems tab.")
             else:
-                pid = st.selectbox("Phone system", list(ps), format_func=pbx_label, key="new_pbx")
+                bs = brands()
+                b1, b2 = st.columns(2)
+                with b1:
+                    pid = st.selectbox("Phone system", list(ps), format_func=pbx_label, key="new_pbx")
+                with b2:
+                    new_brand = st.selectbox("Brand", list(bs), format_func=lambda k: bs[k]["name"], key="new_brand",
+                                             help="What the customer sees: name, support email and phone")
                 name = st.text_input("Company name", placeholder="e.g. Acme Plumbing Ltd")
                 c1, c2 = st.columns(2)
                 with c1:
@@ -922,14 +995,15 @@ def admin_view():
                     try:
                         created = get_client(pid).ensure_phonebook(book)
                         pw = generate_password()
-                        rec = {"name": name.strip(), "pbx": pid, "phonebook": book, "password_hash": hash_password(pw),
+                        rec = {"name": name.strip(), "pbx": pid, "brand": new_brand, "phonebook": book, "password_hash": hash_password(pw),
                                "created": time.strftime("%Y-%m-%d"), "created_by": who}
                         info = {"title": ("Phone book created on the PBX" if created else "Existing phone book linked")
-                                + f" – {name} is ready.", "login": login, "pw": pw}
+                                + f" – {name} is ready.", "login": login, "pw": pw,
+                                "brand_name": bs[new_brand]["name"], "link": login_link(new_brand)}
                         if stor:
                             save(lambda d: d["tenants"].update({login: rec}), f"Add customer {login}")
                         else:
-                            info["snippet"] = (f'[tenants.{login}]\nname = {toml_str(rec["name"])}\npbx = "{pid}"\n'
+                            info["snippet"] = (f'[tenants.{login}]\nname = {toml_str(rec["name"])}\npbx = "{pid}"\nbrand = "{new_brand}"\n'
                                                f'phonebook = "{book}"\npassword_hash = "{rec["password_hash"]}"')
                         st.session_state["once_new"] = info
                         _bump_status()
