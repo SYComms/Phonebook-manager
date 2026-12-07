@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "2.0 (multi-PBX)"
+VERSION = "2.1 (multi-PBX)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -50,6 +50,7 @@ STATUS_HINTS = {
     -15: "Invalid value sent to the PBX",
     -25: "Item already exists",
     -37: "Wrong username or password",
+    -121: "Wrong username or password",
     -43: "Not permitted for this user (check API user permissions)",
     -45: "Too many login attempts – IP may be blacklisted on the PBX",
     -47: "No permission for this action – API users can't manage phone books; use mode = \"cgi\" with a web login",
@@ -94,6 +95,7 @@ class UCMClient:
         self.lock = threading.RLock()
         self.last_probe: list[str] = []
         self.auth: dict = {}
+        self.bad_login = ""
         self.last_http = None
 
     # ------------------------------------------------------------ transport
@@ -128,7 +130,10 @@ class UCMClient:
         token = hashlib.md5((challenge + self.password).encode()).hexdigest()
         lg = self._send(ep, {"action": "login", "user": self.username, "token": token})
         if lg.get("status") != 0:
-            raise UCMError(f"login failed: {self._explain(lg.get('status'))}", lg.get("status"))
+            left = (lg.get("response") or {}).get("remain_num") if isinstance(lg.get("response"), dict) else None
+            raise UCMError(f"login failed: {self._explain(lg.get('status'))}"
+                           + (f" – {left} attempt(s) left before the PBX locks this login" if left not in (None, "") else ""),
+                           lg.get("status"))
         resp = lg.get("response") or {}
         if isinstance(resp, dict) and resp.get("need_mfa") == "yes":
             raise UCMError("login needs two-factor (MFA) for this user – use a user without MFA")
@@ -143,8 +148,13 @@ class UCMClient:
                            f"Set-Cookie names: [{', '.join(self.last_http.cookies.keys())}]")
         return auth
 
-    def login(self) -> Endpoint:
+    BAD_LOGIN = (-37, -121, -45, -68)
+
+    def login(self, force: bool = False) -> Endpoint:
         with self.lock:
+            # After a wrong password, don't keep retrying on every page load (that can lock the PBX login)
+            if not force and self.bad_login:
+                raise UCMError(f"Paused after a failed login – fix Secrets, reboot, then press Test connection. ({self.bad_login})")
             tries = [self.endpoint] if self.endpoint else candidate_endpoints(self.base_url)
             self.last_probe = []
             last_err = None
@@ -157,12 +167,14 @@ class UCMClient:
                     if probe.get("status") != 0:
                         raise UCMError(f"logged in (session via {', '.join(auth) or 'http cookie'}), but "
                                        f"listPhonebookDn gave {self._explain(probe.get('status'))}", probe.get("status"))
-                    self.auth, self.endpoint = auth, ep
+                    self.auth, self.endpoint, self.bad_login = auth, ep, ""
                     self.cookie = "ok"
                     self.last_probe.append(f"✔ {ep.mode.upper()} {ep.url} (session via {', '.join(auth) or 'http cookie'})")
                     return ep
                 except (requests.RequestException, UCMError) as e:
                     last_err = e
+                    if isinstance(e, UCMError) and e.status in self.BAD_LOGIN:
+                        self.bad_login = str(e)
                     self.last_probe.append(f"✘ {ep.mode.upper()} {ep.url} – {str(e)[:300]}")
             raise UCMError(f"Could not log in to the PBX. Last error: {last_err}")
 
@@ -264,7 +276,7 @@ class MockUCM:
         self.applied = 0
         self.lock = threading.RLock()
 
-    def login(self):
+    def login(self, force=False):
         return self.endpoint
 
     def list_phonebooks(self):
