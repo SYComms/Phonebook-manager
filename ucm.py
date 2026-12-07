@@ -51,7 +51,7 @@ STATUS_HINTS = {
     -37: "Wrong username or password",
     -43: "Not permitted for this user (check API user permissions)",
     -45: "Too many login attempts – IP may be blacklisted on the PBX",
-    -47: "No permission for this action",
+    -47: "No permission for this action – API users can't manage phone books; use mode = \"cgi\" with a web login",
     -68: "Login restricted (check permitted IPs on the API user)",
 }
 
@@ -70,12 +70,11 @@ def candidate_endpoints(base_url: str) -> list[Endpoint]:
     p = urlparse(base_url if "://" in base_url else "https://" + base_url)
     root = f"{p.scheme}://{p.netloc}"
     host = p.hostname
-    return [
-        Endpoint("api", f"{root}/api"),
-        Endpoint("api", f"{p.scheme}://{host}:8089/api"),
-        Endpoint("api", f"{root}/ucm/api"),
+    return [  # web-page endpoints first: API users can't manage phone books (-47)
         Endpoint("cgi", f"{root}/ucm/cgi"),
         Endpoint("cgi", f"{root}/cgi"),
+        Endpoint("api", f"{root}/api"),
+        Endpoint("api", f"{p.scheme}://{host}:8089/api"),
     ]
 
 
@@ -100,7 +99,8 @@ class UCMClient:
         if ep.mode == "api":
             r = self.http.post(ep.url, json={"request": payload}, verify=self.verify, timeout=self.timeout)
         else:
-            r = self.http.post(ep.url, data=payload, verify=self.verify, timeout=self.timeout)
+            headers = {"Cookie": f"session-identify={payload['cookie']}"} if payload.get("cookie") else {}
+            r = self.http.post(ep.url, data=payload, headers=headers, verify=self.verify, timeout=self.timeout)
         r.raise_for_status()
         try:
             return r.json()
@@ -130,8 +130,14 @@ class UCMClient:
             last_err = None
             for ep in tries:
                 try:
-                    self.cookie = self._login_on(ep)
-                    self.endpoint = ep
+                    cookie = self._login_on(ep)
+                    # Logging in isn't enough: the official API user can't manage phonebooks (status -47),
+                    # so prove we can list them before settling on this endpoint.
+                    probe = self._send(ep, {"action": "listPhonebookDn", "cookie": cookie, "options": "dn"})
+                    if probe.get("status") != 0:
+                        raise UCMError(f"logged in, but listPhonebookDn gave {self._explain(probe.get('status'))}",
+                                       probe.get("status"))
+                    self.cookie, self.endpoint = cookie, ep
                     self.last_probe.append(f"✔ {ep.mode.upper()} {ep.url}")
                     return ep
                 except (requests.RequestException, UCMError) as e:
