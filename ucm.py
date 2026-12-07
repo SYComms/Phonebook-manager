@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "2.2 (multi-PBX)"
+VERSION = "2.3 (phone setup)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -222,7 +222,7 @@ class UCMClient:
     def ensure_phonebook(self, prefix: str) -> bool:
         """Create ou=<prefix> if missing. Returns True if it was created."""
         dn = dn_for(prefix)
-        if dn in self.phonebook_dns():
+        if dn.lower() in {d.lower() for d in self.phonebook_dns()}:
             return False
         self.call("addPhonebook", dn_id="", phonebook_prefix=prefix, ldap_phonebooks=dn)
         try:
@@ -290,7 +290,7 @@ class MockUCM:
 
     def ensure_phonebook(self, prefix):
         dn = dn_for(prefix)
-        if dn in self.books:
+        if dn.lower() in {d.lower() for d in self.books}:
             return False
         self.books[dn] = {}
         return True
