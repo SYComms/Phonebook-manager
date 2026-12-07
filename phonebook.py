@@ -123,9 +123,7 @@ def normalise(df: pd.DataFrame, mapping: dict) -> tuple[list[dict], list[dict]]:
         if not 3 <= len(c["accountnumber"]) <= 20:
             problems.append({"Line": line, "Name": c["calleridname"], "Problem": f"Number looks wrong ({c['accountnumber']})"})
             continue
-        if not c["calleridname"]:
-            problems.append({"Line": line, "Name": "", "Problem": f"No name for {c['accountnumber']}"})
-            continue
+        # A contact with a number but no name is allowed (existing PBX books contain these)
         if c["accountnumber"] in seen:
             problems.append({"Line": line, "Name": c["calleridname"], "Problem": f"Duplicate number {c['accountnumber']} – first one kept"})
             continue
