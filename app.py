@@ -205,7 +205,7 @@ def get_store():
 
 
 @st.cache_data(ttl=30, show_spinner=False)
-def _load_store(_gen):
+def _load_store(gen):
     stor = get_store()
     if not stor:
         return {"pbx": {}, "tenants": {}, "staff": {}}, ""
@@ -699,7 +699,7 @@ def toml_str(v: str) -> str:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _pbx_status(pid, _key):
+def _pbx_status(pid, key):
     """(online, {dn: count}, error) – cached for a minute so the admin pages stay quick."""
     client = get_client(pid)
     if client is None:
@@ -707,13 +707,20 @@ def _pbx_status(pid, _key):
     try:
         return True, client.phonebook_counts(), ""
     except Exception as e:
-        return False, {}, str(e)[:200]
+        if "Paused" in str(e) or getattr(e, "status", None) in (-37, -121, -45, -68):
+            return False, {}, str(e)[:250]
+        try:  # one fresh retry – covers an expired PBX session or a network blip
+            if hasattr(client, "auth"):
+                client.cookie = None
+            return True, client.phonebook_counts(), ""
+        except Exception as e2:
+            return False, {}, str(e2)[:250]
 
 
 def pbx_status(pid):
     p = pbxs().get(pid, {})
     return _pbx_status(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
-                             st.session_state.get("status_gen", 0)))
+                             VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
 
 
 def phone_setup_panel(slug: str, admin: bool, key: str):
@@ -852,8 +859,8 @@ def admin_view():
 
     with st.sidebar:
         sidebar_brand()
-        rows = "".join(f'<div class="pe-status">{esc(ps[pid].get("name", pid))}<b><span class="d{"" if status[pid][0] else " off"}"></span>'
-                       f'{"Online" if status[pid][0] else "Offline"}</b></div>' for pid in ps) or '<div class="pe-status">Phone systems<b>none yet</b></div>'
+        rows = "".join(f'<div class="pe-status" title="{esc(status[pid][2])}">{esc(ps[pid].get("name", pid))}<b><span class="d{"" if status[pid][0] else " off"}"></span>'
+                       f'{"Online" if status[pid][0] else ("Paused" if "Paused" in status[pid][2] else "Offline")}</b></div>' for pid in ps) or '<div class="pe-status">Phone systems<b>none yet</b></div>'
         store_row = (f'<div class="pe-status">Data store<b><span class="d{" off" if store_err else ""}"></span>{"Error" if store_err else "Connected"}</b></div>'
                      if stor else '<div class="pe-status">Data store<b><span class="d off"></span>Not set up</b></div>')
         render_html(rows + store_row + f'<div class="pe-status">Signed in as<b>{esc(who)}</b></div>')
@@ -1151,10 +1158,12 @@ def admin_view():
                            "auto_apply": p_aa, "verify_tls": False, "show_ldap_password": False,
                            "added": time.strftime("%Y-%m-%d"), "added_by": who}
                     if stor:
+                        # no fixed endpoint: tries /ucm/cgi (GCC) then /cgi (stand-alone UCM, e.g. port 8089)
                         test = UCMClient(base_url=rec["url"], username=rec["username"], password=p_pw,
-                                         endpoint=rec["endpoint"], mode="cgi", verify_tls=False)
+                                         endpoint=None, mode="cgi", verify_tls=False)
                         try:
                             test.login(force=True)
+                            rec["endpoint"] = test.endpoint.url
                             books = test.phonebook_counts()
                             rec.update(password=p_pw, bind_password=p_bind)
                             save(lambda d: d["pbx"].update({pid: rec}), f"Add phone system {pid} ({host})")
