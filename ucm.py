@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "3.2 (brands)"
+VERSION = "3.3 (status + port 8089)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -72,12 +72,8 @@ def candidate_endpoints(base_url: str) -> list[Endpoint]:
     p = urlparse(base_url if "://" in base_url else "https://" + base_url)
     root = f"{p.scheme}://{p.netloc}"
     host = p.hostname
-    return [  # web-page endpoints first: API users can't manage phone books (-47)
-        Endpoint("cgi", f"{root}/ucm/cgi"),
-        Endpoint("cgi", f"{root}/cgi"),
-        Endpoint("api", f"{root}/api"),
-        Endpoint("api", f"{p.scheme}://{host}:8089/api"),
-    ]
+    # GCC boxes: /ucm/cgi · stand-alone UCMs (often on port 8089): /cgi
+    return [Endpoint("cgi", f"{root}/ucm/cgi"), Endpoint("cgi", f"{root}/cgi")]
 
 
 class UCMClient:
@@ -96,6 +92,7 @@ class UCMClient:
         self.last_probe: list[str] = []
         self.auth: dict = {}
         self.bad_login = ""
+        self.bad_login_at = 0.0
         self.last_http = None
 
     # ------------------------------------------------------------ transport
@@ -153,8 +150,8 @@ class UCMClient:
     def login(self, force: bool = False) -> Endpoint:
         with self.lock:
             # After a wrong password, don't keep retrying on every page load (that can lock the PBX login)
-            if not force and self.bad_login:
-                raise UCMError(f"Paused after a failed login – fix Secrets, reboot, then press Test connection. ({self.bad_login})")
+            if not force and self.bad_login and time.time() - self.bad_login_at < 900:
+                raise UCMError(f"Paused after a failed login – check the password, then press Test connection. ({self.bad_login})")
             tries = [self.endpoint] if self.endpoint else candidate_endpoints(self.base_url)
             self.last_probe = []
             last_err = None
@@ -174,7 +171,9 @@ class UCMClient:
                 except (requests.RequestException, UCMError) as e:
                     last_err = e
                     if isinstance(e, UCMError) and e.status in self.BAD_LOGIN:
-                        self.bad_login = str(e)
+                        self.bad_login, self.bad_login_at = str(e), time.time()
+                        self.last_probe.append(f"✘ {ep.mode.upper()} {ep.url} – {str(e)[:300]}")
+                        raise UCMError(f"Could not log in to the PBX: {e}", e.status)
                     self.last_probe.append(f"✘ {ep.mode.upper()} {ep.url} – {str(e)[:300]}")
             raise UCMError(f"Could not log in to the PBX. Last error: {last_err}")
 
