@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "3.4 (DP750)"
+VERSION = "4.1 (Wave + root check)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -259,6 +259,68 @@ class UCMClient:
     def apply_changes(self):
         self.call("applyChanges")
 
+
+    # ------------------------------------------------------------ Wave: departments & external contacts
+    # Taken from the PBX's Contacts pages (GCC6010, Dec 2026):
+    #   listDepartment, addDepartment, listExternalCloudUsers, updateUsersDepartment,
+    #   listExternalContact, addExternalContact, updateExternalContact, deleteExternalContact
+    def list_departments(self) -> list[dict]:
+        rows = self.call("listDepartment").get("local_department_info") or []
+        return [{"id": int(r.get("department_id") or 0), "name": str(r.get("name") or "").strip() or "Enterprise Root Directory",
+                 "father_id": int(r.get("father_id") or 0), "policy_id": int(r.get("policy_id") or 0),
+                 "users": int(r.get("users_cnt") or 0)} for r in rows]
+
+    def add_department(self, name: str, policy_id: int = 3, father_id: int = 1) -> int:
+        """policy 3 = 'Department & Sub-Department Contacts' (each customer only sees their own)."""
+        name = name.strip()[:60]
+        self.call("addDepartment", name=name, policy_id=str(policy_id), father_id=str(father_id), dept_auth="", type="0")
+        for d in self.list_departments():
+            if d["name"] == name and d["father_id"] == father_id:
+                return d["id"]
+        raise UCMError(f"Department '{name}' was created but couldn't be found afterwards")
+
+    def list_extension_users(self) -> list[dict]:
+        rows = self.call("listExternalCloudUsers").get("local_users") or []
+        return [{"user_id": int(r.get("user_id") or 0), "extension": str(r.get("user_name") or ""),
+                 "department_id": int(r.get("department_id") or 0),
+                 "name": " ".join(x for x in (r.get("first_name"), r.get("last_name")) if x)} for r in rows]
+
+    def move_users_to_department(self, user_ids: list[int], dept_id: int):
+        if user_ids:
+            self.call("updateUsersDepartment", user_id=",".join(str(u) for u in user_ids),
+                      department_id=str(dept_id), department_type="0")
+
+    def list_external(self, dept_id: int | None = None) -> list[dict]:
+        out, page = [], 1
+        while True:
+            r = self.call("listExternalContact", page=str(page), item_num="200", sord="asc", sidx="phone_number")
+            rows = r.get("external_contact_users") or []
+            out.extend(rows)
+            if page >= int(r.get("total_page") or 1) or not rows:
+                break
+            page += 1
+        if dept_id is not None:
+            out = [x for x in out if int(x.get("department_id") or 0) == int(dept_id)]
+        return out
+
+    @staticmethod
+    def _ext_payload(dept_id, w: dict) -> dict:
+        return {"phone_number": w.get("phone_number", ""), "first_name": w.get("first_name", ""), "last_name": w.get("last_name", ""),
+                "email": w.get("email", ""), "family_number": w.get("family_number", ""), "fax": w.get("fax", ""),
+                "comment": w.get("comment", ""), "policy_id": "0", "department_id": str(dept_id), "department_type": "0"}
+
+    def add_external(self, dept_id: int, w: dict):
+        self.call("addExternalContact", user_name=w.get("phone_number", ""), **self._ext_payload(dept_id, w))
+
+    def update_external(self, user_id: int, dept_id: int, w: dict):
+        self.call("updateExternalContact", user_id=str(user_id), **self._ext_payload(dept_id, w))
+
+    def delete_external(self, user_ids: list[int]):
+        for i in range(0, len(user_ids), 50):
+            chunk = user_ids[i:i + 50]
+            if chunk:
+                self.call("deleteExternalContact", user_id=",".join(str(u) for u in chunk))
+
     @staticmethod
     def _guard(dn: str):
         if dn in PROTECTED_DNS or not dn.endswith("," + BASE_DN) or not dn.startswith("ou="):
@@ -274,6 +336,10 @@ class MockUCM:
         self.last_probe = ["✔ MOCK in-memory PBX (no real system connected)"]
         self.applied = 0
         self.lock = threading.RLock()
+        self.depts = {1: {"id": 1, "name": "Enterprise Root Directory", "father_id": 0, "policy_id": 1, "users": 0}}
+        self.ext_users = [{"user_id": 100 + i, "extension": str(2000 + i), "department_id": 1, "name": f"User {2000 + i}"} for i in range(6)]
+        self.external: dict[int, dict] = {}
+        self._next = 500
 
     def login(self, force=False):
         return self.endpoint
@@ -313,3 +379,37 @@ class MockUCM:
 
     def apply_changes(self):
         self.applied += 1
+
+    # Wave (mock)
+    def list_departments(self):
+        for d in self.depts.values():
+            d["users"] = sum(1 for x in self.ext_users if x["department_id"] == d["id"])
+        return [dict(d) for d in self.depts.values()]
+
+    def add_department(self, name, policy_id=3, father_id=1):
+        i = max(self.depts) + 1
+        self.depts[i] = {"id": i, "name": name.strip(), "father_id": father_id, "policy_id": policy_id, "users": 0}
+        return i
+
+    def list_extension_users(self):
+        return [dict(x) for x in self.ext_users]
+
+    def move_users_to_department(self, user_ids, dept_id):
+        for x in self.ext_users:
+            if x["user_id"] in user_ids:
+                x["department_id"] = dept_id
+
+    def list_external(self, dept_id=None):
+        rows = [dict(v) for v in self.external.values()]
+        return [r for r in rows if dept_id is None or r["department_id"] == dept_id]
+
+    def add_external(self, dept_id, w):
+        self._next += 1
+        self.external[self._next] = {**w, "user_id": self._next, "department_id": dept_id}
+
+    def update_external(self, user_id, dept_id, w):
+        self.external[user_id] = {**w, "user_id": user_id, "department_id": dept_id}
+
+    def delete_external(self, user_ids):
+        for i in user_ids:
+            self.external.pop(i, None)
