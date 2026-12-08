@@ -1,1528 +1,415 @@
 """
-Phone Book Manager – lets each customer on a shared Grandstream UCM manage
-their own LDAP phone book, and gives SY Comms an admin view to set them up.
+Talks to a Grandstream UCM / GCC phone system to manage its LDAP phonebooks.
+
+The action names below were taken from the UCM's own web interface
+(LDAP Server > LDAP Phonebook) and tested on the SY Comms GCC6010:
+    listPhonebookDn, addPhonebook + phonebookAdd, listLDAPContacts,
+    addContact, deleteContact, phonebookUpdate, applyChanges
+
+Two ways of logging in are supported:
+    "api" - Grandstream's official HTTPS API (Integrations > API Configuration),
+            JSON body {"request": {...}}. Recommended: use a dedicated API user.
+    "cgi" - the same endpoint the web pages use, form-encoded.
+Both use challenge -> login(token = md5(challenge + password)) -> cookie.
 """
 from __future__ import annotations
 
 import hashlib
-import hmac
-import html as html_lib
-import inspect
-import re
-import secrets as pysecrets
-import string
+import json
+import threading
 import time
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-import pandas as pd
-import streamlit as st
+import requests
+import urllib3
 
-import phonebook as pb
-from store import GitHubStore, LocalStore, StoreError, new_key
-import wave as wv
-from ucm import BASE_DN, PROTECTED_DNS, VERSION, MockUCM, UCMClient, UCMError, dn_for
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-st.set_page_config(page_title="Phone Book Manager", page_icon="📇", layout="wide")
+VERSION = "4.1 (Wave + root check)"
+BASE_DN = "dc=pbx,dc=com"
+PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
-# ============================================================ design system
-CSS = """
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-:root{--bg:#0A0E1A;--surface:#111827;--surface-2:#161F33;--surface-3:#1C2740;--border:rgba(148,163,184,.14);--border-strong:rgba(148,163,184,.26);--text:#E7EAF3;--muted:#8C98B0;--faint:#5E6A82;--accent:#7C83FF;--accent-2:#38D6F5;--accent-soft:rgba(124,131,255,.14);--good:#34D399;--warn:#FBBF24;--risk:#FB923C;--bad:#F87171;--radius:14px;--grad:linear-gradient(135deg,#7C83FF 0%,#38D6F5 100%);}
-html,body,[class*="css"],.stApp,button,input,textarea,select{font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif!important}
-.stApp{background:radial-gradient(1200px 500px at 85% -10%,rgba(56,214,245,.07),transparent 60%),radial-gradient(900px 500px at 10% -20%,rgba(124,131,255,.10),transparent 60%),var(--bg)}
-[data-testid="stHeader"]{background:transparent}[data-testid="stDecoration"]{display:none}footer{visibility:hidden}
-.block-container{padding-top:1.6rem!important;padding-bottom:3rem!important;max-width:1400px}
-[data-testid="stSidebar"]{background:linear-gradient(180deg,#0D1322 0%,#0A0E1A 100%);border-right:1px solid var(--border)}
-[data-testid="stWidgetLabel"] p{font-size:.76rem!important;font-weight:600!important;color:var(--muted)!important;text-transform:uppercase;letter-spacing:.06em}
-[data-testid="stCaptionContainer"]{color:var(--muted)!important}
-[class*="st-key-card-"]{background:linear-gradient(180deg,rgba(22,31,51,.85) 0%,rgba(17,24,39,.85) 100%);border:1px solid var(--border)!important;border-radius:var(--radius);padding:22px 22px 18px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 20px 40px -24px rgba(0,0,0,.6);margin-bottom:18px}
-[data-baseweb="input"],[data-baseweb="select"]>div,[data-baseweb="textarea"]{background:var(--surface)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important}
-[data-baseweb="input"]:focus-within,[data-baseweb="select"]>div:focus-within,[data-baseweb="textarea"]:focus-within{border-color:var(--accent)!important;box-shadow:0 0 0 3px var(--accent-soft)!important}
-[data-baseweb="input"]>div,[data-baseweb="base-input"]{background:transparent!important}
-.stButton button,.stDownloadButton button,.stFormSubmitButton button{border-radius:10px!important;font-weight:600!important;border:1px solid var(--border-strong)!important;background:var(--surface-2)!important;color:var(--text)!important;transition:all .15s ease}
-.stButton button:hover,.stDownloadButton button:hover{border-color:var(--accent)!important;transform:translateY(-1px)}
-.stButton button[kind="primary"],.stDownloadButton button[kind="primary"],.stFormSubmitButton button,[data-testid="stBaseButton-primary"]{background:var(--grad)!important;border:none!important;color:#0A0E1A!important;box-shadow:0 8px 24px -10px rgba(124,131,255,.8)}
-.stButton button[kind="primary"] p,[data-testid="stBaseButton-primary"] p,.stFormSubmitButton button p,.stDownloadButton button[kind="primary"] p{color:#0A0E1A!important;font-weight:700!important}
-[data-testid="stTabs"] [role="tablist"],[data-baseweb="tab-list"]{gap:4px;background:var(--surface);padding:4px;border-radius:12px;border:1px solid var(--border);width:fit-content}
-[data-testid="stTabs"] [role="tab"],[data-baseweb="tab"]{border-radius:9px!important;padding:8px 16px!important;color:var(--muted)!important;background:transparent!important}
-[data-testid="stTabs"] [role="tab"][aria-selected="true"],[data-baseweb="tab"][aria-selected="true"]{background:var(--surface-3)!important;color:var(--text)!important}
-[data-baseweb="tab-highlight"],[data-baseweb="tab-border"],[data-testid="stTabs"] .react-aria-SelectionIndicator{display:none!important}
-[data-testid="stDataFrame"]{border:1px solid var(--border);border-radius:12px;overflow:hidden}
-[data-testid="stExpander"] details{background:var(--surface);border:1px solid var(--border)!important;border-radius:12px!important}
-[data-testid="stAlert"]{border-radius:12px!important}
-[data-testid="stFileUploaderDropzone"]{background:var(--surface)!important;border:1.5px dashed var(--border-strong)!important;border-radius:12px!important}
-.pe-hero{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap;padding:6px 2px 22px;margin-bottom:18px;border-bottom:1px solid var(--border)}
-.pe-eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:.72rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--accent-2);margin-bottom:8px}
-.pe-eyebrow .dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 0 4px rgba(52,211,153,.15)}
-.pe-eyebrow .dot.off{background:var(--bad);box-shadow:0 0 0 4px rgba(248,113,113,.15)}
-.pe-title{font-size:2.05rem;font-weight:800;letter-spacing:-.035em;line-height:1.1;color:var(--text)}
-.pe-title span{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
-.pe-sub{color:var(--muted);font-size:.95rem;margin-top:8px;max-width:620px}
-.pe-stepper{display:flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:6px}
-.pe-step{display:flex;align-items:center;gap:8px;padding:7px 14px 7px 7px;border-radius:999px;font-size:.82rem;font-weight:600;color:var(--faint);white-space:nowrap}
-.pe-step .num{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:.72rem;font-weight:700;border:1px solid var(--border-strong)}
-.pe-step.done{color:var(--muted)}.pe-step.done .num{background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.45);color:var(--good)}
-.pe-step.active{background:var(--surface-3);color:var(--text)}.pe-step.active .num{background:var(--grad);border:none;color:#0A0E1A}
-.pe-step-sep{width:14px;height:1px;background:var(--border-strong)}
-.pe-section{display:flex;align-items:center;gap:12px;margin-bottom:16px}
-.pe-section .badge{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font-weight:800;font-size:.85rem;border:1px solid rgba(124,131,255,.3)}
-.pe-section .t{font-size:1.08rem;font-weight:700;color:var(--text)}.pe-section .s{font-size:.82rem;color:var(--muted);margin-top:2px}
-.pe-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:.76rem;font-weight:600;background:var(--surface-3);color:var(--text);border:1px solid var(--border);white-space:nowrap;margin:0 6px 6px 0}
-.pe-chip.accent{background:var(--accent-soft);color:#B9BDFF;border-color:rgba(124,131,255,.3)}
-.pe-chip.good{background:rgba(52,211,153,.12);color:var(--good);border-color:rgba(52,211,153,.3)}
-.pe-chip.warn{background:rgba(251,191,36,.12);color:var(--warn);border-color:rgba(251,191,36,.3)}
-.pe-chip.bad{background:rgba(248,113,113,.12);color:var(--bad);border-color:rgba(248,113,113,.3)}
-.pe-logo{width:40px;height:40px;border-radius:12px;background:var(--grad);display:grid;place-items:center;color:#0A0E1A;box-shadow:0 10px 24px -10px rgba(124,131,255,.9)}
-.pe-login-head{text-align:center;margin:8vh 0 22px}.pe-login-head .pe-logo{width:54px;height:54px;margin:0 auto 16px;border-radius:16px}
-.pe-login-head .t{font-size:1.6rem;font-weight:800;letter-spacing:-.03em;color:var(--text)}.pe-login-head .s{color:var(--muted);font-size:.92rem;margin-top:6px}
-.pe-kpi{background:var(--surface);border:1px solid var(--border);border-top:2px solid var(--accent);border-radius:14px;padding:14px 16px}
-.pe-kpi .l{font-size:.68rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
-.pe-kpi{display:flex;justify-content:space-between;align-items:center}.pe-kpi .v{margin-top:0!important;font-size:1.35rem;font-weight:800;letter-spacing:-.03em;color:var(--text);margin-top:4px}
-.pe-brand{display:flex;align-items:center;gap:12px;margin:4px 0 18px}.pe-brand .n{font-weight:800;color:var(--text);font-size:1.02rem}.pe-brand .tg{font-size:.76rem;color:var(--muted)}
-.pe-status{display:flex;align-items:center;justify-content:space-between;font-size:.82rem;color:var(--muted);padding:7px 0;border-bottom:1px solid var(--border)}
-.pe-status b{color:var(--text);font-weight:600;display:flex;align-items:center;gap:7px}.pe-status .d{width:7px;height:7px;border-radius:50%;background:var(--good)}.pe-status .d.off{background:var(--bad)}
-.pe-empty{display:flex;gap:16px;align-items:flex-start;padding:8px 2px}
-.pe-empty .ic{width:46px;height:46px;border-radius:12px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;flex-shrink:0}
-.pe-empty .t{font-weight:700;color:var(--text);margin-bottom:6px}.pe-empty ol{margin:0;padding-left:18px;color:var(--muted);font-size:.88rem;line-height:1.7}
-.pe-settings{width:100%;border-collapse:collapse;font-size:.86rem}
-.pe-settings td{padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:top}
-.pe-settings td:first-child{color:var(--muted);width:38%;font-weight:600}
-.pe-settings code{background:var(--surface-3);color:#C9CCFF;padding:2px 7px;border-radius:6px;font-size:.82rem;word-break:break-all}
-.pe-note{font-size:.82rem;color:var(--muted);margin-top:10px}
-"""
-st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
-
-ICON_BOOK = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="16" y2="7"/><line x1="9" y1="11" x2="14" y2="11"/></svg>'
-ICON_UPLOAD = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>'
-ICON_USERS = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>'
+# Contact fields used by the UCM (order = column order in the app)
+FIELDS = [
+    "accountnumber", "calleridname", "firstname", "lastname", "department",
+    "mobilenumber", "homenumber", "email", "fax", "position",
+]
 
 
-def esc(v):
-    return html_lib.escape(str(v if v is not None else ""), quote=True)
+class UCMError(Exception):
+    def __init__(self, message: str, status=None):
+        super().__init__(message)
+        self.status = status
 
 
-def render_html(markup, target=None):
-    (target or st).markdown("".join(l.strip() for l in markup.splitlines()), unsafe_allow_html=True)
-
-
-def chip(text, tone=""):
-    return f'<span class="pe-chip {tone}">{esc(text)}</span>'
-
-
-def section_header(num, title, subtitle=""):
-    render_html(f'<div class="pe-section"><div class="badge">{num}</div><div><div class="t">{esc(title)}</div>'
-                + (f'<div class="s">{esc(subtitle)}</div>' if subtitle else "") + "</div></div>")
-
-
-def empty_state(icon, title, steps):
-    items = "".join(f"<li>{esc(s)}</li>" for s in steps)
-    render_html(f'<div class="pe-empty"><div class="ic">{icon}</div><div><div class="t">{esc(title)}</div><ol>{items}</ol></div></div>')
-
-
-def _full_width():
-    try:
-        if "width" in inspect.signature(st.button).parameters:
-            return {"width": "stretch"}
-    except (TypeError, ValueError):
-        pass
-    return {"use_container_width": True}
-
-
-FULL_WIDTH = _full_width()
-
-
-def columns(spec, **kw):
-    try:
-        return st.columns(spec, vertical_alignment="bottom", **kw)
-    except TypeError:
-        return st.columns(spec, **kw)
-
-
-def show_df(df, **kw):
-    try:
-        st.dataframe(df, width="stretch", hide_index=True, **kw)
-    except TypeError:
-        st.dataframe(df, use_container_width=True, hide_index=True, **kw)
-
-
-def hero(target, eyebrow, title, accent, sub, steps=None, online=True):
-    stepper = ""
-    if steps:
-        parts = []
-        for i, (label, state) in enumerate(steps, 1):
-            num = "✓" if state == "done" else str(i)
-            parts.append(f'<div class="pe-step {state}"><div class="num">{num}</div>{esc(label)}</div>')
-        stepper = '<div class="pe-stepper">' + '<div class="pe-step-sep"></div>'.join(parts) + "</div>"
-    dot = "dot" if online else "dot off"
-    render_html(f'<div class="pe-hero"><div><div class="pe-eyebrow"><span class="{dot}"></span>{esc(eyebrow)}</div>'
-                f'<div class="pe-title">{esc(title)} <span>{esc(accent)}</span></div><div class="pe-sub">{esc(sub)}</div></div>'
-                f'{stepper}</div>', target)
-
-
-# ============================================================ config
-def cfg(section, key, default=None):
-    try:
-        return st.secrets[section][key]
-    except (KeyError, FileNotFoundError, AttributeError):
-        return default
-    except Exception:
-        return default
-
-
-BRAND = cfg("app", "brand", "SY Comms")
-
-DEFAULT_BRANDS = {
-    "sycomms": {"name": "SY Comms", "email": "support@sycomms.co.uk", "phone": "01743 667419"},
-    "syplus": {"name": "SY Plus", "email": "hello@syplus.co.uk", "phone": "0333 360 8280"},
-    "swcomms": {"name": "SW Telecoms", "email": "support@southwalestelecoms.co.uk", "phone": "01792 004407"},
+STATUS_HINTS = {
+    -6: "Session expired",
+    -7: "Connection/session problem",
+    -8: "Request timed out",
+    -15: "Invalid value sent to the PBX",
+    -25: "Item already exists",
+    -37: "Wrong username or password",
+    -121: "Wrong username or password",
+    -43: "Not permitted for this user (check API user permissions)",
+    -45: "Too many login attempts – IP may be blacklisted on the PBX",
+    -47: "No permission for this action – API users can't manage phone books; use mode = \"cgi\" with a web login",
+    -68: "Login restricted (check permitted IPs on the API user)",
 }
 
 
-# ------------------------------------------------------------ data store (phone systems / customers / staff)
-def store_settings() -> dict:
-    try:
-        return dict(st.secrets.get("store", {}))
-    except Exception:
-        return {}
-
-
-@st.cache_resource(show_spinner=False)
-def _make_store(kind, token, repo, key, path, branch, local_path):
-    if kind == "github":
-        return GitHubStore(token, repo, key, path=path, branch=branch)
-    if kind == "local":
-        return LocalStore(local_path, key)
-    return None
-
-
-def get_store():
-    s = store_settings()
-    if s.get("github_token") and s.get("repo"):
-        return _make_store("github", s["github_token"], s["repo"], s.get("key"), s.get("path", "phonebook-data.json"),
-                           s.get("branch", "main"), None)
-    if s.get("local_path"):
-        return _make_store("local", None, None, s.get("key"), None, None, s["local_path"])
-    return None
-
-
-@st.cache_data(ttl=30, show_spinner=False)
-def _load_store(gen):
-    stor = get_store()
-    if not stor:
-        return {"pbx": {}, "tenants": {}, "staff": {}}, ""
-    try:
-        return stor.load(), ""
-    except Exception as e:
-        return {"pbx": {}, "tenants": {}, "staff": {}}, str(e)
-
-
-def store_data():
-    return _load_store(st.session_state.get("store_gen", 0) + _global_gen())
-
-
-@st.cache_resource
-def _gen_box():
-    return {"n": 0}
-
-
-def _global_gen():
-    return _gen_box()["n"]
-
-
-def save(change, message):
-    """Apply change(data) to the data store and refresh everyone's view."""
-    stor = get_store()
-    if not stor:
-        raise StoreError("No data store set up yet – see the How to tab")
-    who = st.session_state.get("who", "admin")
-    stor.update(change, f"{message} (by {who})")
-    _gen_box()["n"] += 1
-    _load_store.clear()
-
-
-def _secrets_section(name) -> dict:
-    try:
-        return {str(k): dict(v) for k, v in st.secrets.get(name, {}).items()}
-    except Exception:
-        return {}
-
-
-def tenants() -> dict:
-    out = {k: {**v, "_src": "secrets"} for k, v in _secrets_section("tenants").items()}
-    out.update({k: {**v, "_src": "store"} for k, v in store_data()[0].get("tenants", {}).items()})
-    return out
-
-
-def staff() -> dict:
-    return store_data()[0].get("staff", {})
-
-
-def brands() -> dict:
-    out = {k: dict(v) for k, v in DEFAULT_BRANDS.items()}
-    for k, v in (store_data()[0].get("brands") or {}).items():
-        out.setdefault(k, {}).update(v)
-    return out
-
-
-def brand_of(slug: str | None = None, key: str | None = None) -> dict:
-    """The brand a customer sees (falls back to SY Comms)."""
-    bs = brands()
-    if slug:
-        key = tenants().get(slug, {}).get("brand") or key
-    return {"key": key if key in bs else "sycomms", **bs.get(key if key in bs else "sycomms", DEFAULT_BRANDS["sycomms"])}
-
-
-def support_line(b: dict) -> str:
-    return " · ".join(x for x in (b.get("email"), b.get("phone")) if x)
-
-
-APP_URL = "https://phonebook-manager-wuw8fyefcptrytymdob7ir.streamlit.app/"
-
-
-def app_url() -> str:
-    """Secrets [app] url if it's been set to a real address, otherwise the live app address."""
-    u = str(cfg("app", "url", "") or "").strip()
-    if not u or "your-app" in u or "<" in u or "example" in u:
-        u = APP_URL
-    return u.rstrip("/") + "/"
-
-
-def login_link(brand_key: str) -> str:
-    return app_url() if brand_key == "sycomms" else f"{app_url()}?brand={brand_key}"
-
-
-def pbxs() -> dict:
-    """{id: settings} from Secrets ([pbx.<id>] or the old single [ucm]) plus the data store (store wins)."""
-    out = {k: {**v, "_src": "secrets"} for k, v in _secrets_section("pbx").items()}
-    if not out:
-        try:
-            if "ucm" in st.secrets:
-                legacy = dict(st.secrets["ucm"])
-                ldap = dict(st.secrets.get("ldap", {}))
-                legacy.setdefault("name", "Main PBX")
-                if ldap.get("server"):
-                    legacy["ldap_server"] = ldap["server"]
-                for a, b in (("port", "ldap_port"), ("tls_mode", "ldap_tls"), ("bind_dn", "bind_dn"), ("bind_password", "bind_password")):
-                    if a in ldap:
-                        legacy[b] = ldap[a]
-                out["main"] = {**legacy, "_src": "secrets"}
-        except Exception:
-            pass
-    out.update({k: {**v, "_src": "store"} for k, v in store_data()[0].get("pbx", {}).items()})
-    return out
-
-
-def pbx_label(pid) -> str:
-    p = pbxs().get(pid, {})
-    return f"{p.get('name', pid)} ({urlparse(_url(p)).hostname or pid})"
-
-
-def _url(p: dict) -> str:
-    u = str(p.get("url", ""))
-    return u if "://" in u or not u else "https://" + u
-
-
-def tenant_pbx(slug: str) -> str:
-    t = tenants().get(slug, {})
-    ids = list(pbxs())
-    return str(t.get("pbx") or (ids[0] if ids else ""))
-
-
-def auto_apply(pid) -> bool:
-    return bool(pbxs().get(pid, {}).get("auto_apply", True))
-
-
-def is_mock(pid) -> bool:
-    return bool(pbxs().get(pid, {}).get("mock", False))
-
-
-def get_client(pid):
-    p = pbxs().get(pid)
-    if not p:
-        return None
-    url = _url(p)
-    endpoint = p.get("endpoint") or (url.rstrip("/") + "/ucm/cgi" if url else None)
-    # Cache keyed on the settings, so changing Secrets always builds a fresh connection
-    return _make_client(pid, bool(p.get("mock", False)), url, p.get("username", ""), p.get("password", ""),
-                        endpoint, p.get("mode", "cgi"), bool(p.get("verify_tls", False)), VERSION)
-
-
-@st.cache_resource(show_spinner=False)
-def _make_client(pid, mock, url, username, password, endpoint, mode, verify_tls, _version):
-    if mock:
-        m = MockUCM()
-        # demo data so the app has something to show
-        for slug, t in tenants().items():
-            if tenant_pbx(slug) != pid:
-                continue
-            dn = dn_for(t.get("phonebook", slug))
-            m.ensure_phonebook(t.get("phonebook", slug))
-            if not m.books[dn]:
-                for c in [
-                    {"accountnumber": "01743123456", "calleridname": "Acme Plumbing", "department": "Acme Plumbing Ltd", "mobilenumber": "07700900123"},
-                    {"accountnumber": "01952654321", "calleridname": "Jane Smith", "department": "Smith & Co Accountants", "homenumber": "01952654300", "email": "jane@smithco.co.uk", "position": "Partner"},
-                    {"accountnumber": "01691777888", "calleridname": "Oswestry Motors", "department": "Oswestry Motors", "mobilenumber": ""},
-                ]:
-                    m.add_contact(dn, {**{f: "" for f in pb.FIELDS}, **c})
-        return m
-    if not url:
-        return None
-    return UCMClient(base_url=url, username=username, password=password,
-                     endpoint=endpoint, mode=mode, verify_tls=verify_tls)
-
-
-# ============================================================ passwords
-def hash_password(pw: str) -> str:
-    salt = pysecrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
-    return f"pbkdf2${200_000}${salt}${h}"
-
-
-def check_password(pw: str, stored: str) -> bool:
-    try:
-        algo, iters, salt, h = stored.split("$")
-        if algo != "pbkdf2":
-            return False
-        test = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(iters)).hex()
-        return hmac.compare_digest(test, h)
-    except Exception:
-        return False
-
-
-def generate_password(n=14) -> str:
-    alphabet = "".join(c for c in string.ascii_letters + string.digits if c not in "O0Il1")
-    return "".join(pysecrets.choice(alphabet) for _ in range(n))
-
-
-def slugify(name: str) -> str:
-    s = re.sub(r"\b(ltd|limited|llp|plc|uk|the)\b\.?", "", name.lower())
-    s = re.sub(r"[^a-z0-9]+", "", s)
-    return s[:24] or "customer"
-
-
-# ============================================================ login
-def login_screen():
-    try:
-        qb = st.query_params.get("brand")
-    except Exception:
-        qb = None
-    b = brand_of(key=qb)
-    _, mid, _ = st.columns([1, 1.1, 1])
-    with mid:
-        render_html(f'<div class="pe-login-head"><div class="pe-logo">{ICON_BOOK}</div>'
-                    f'<div class="t">Phone Book Manager</div><div class="s">Manage the contacts your {esc(b["name"])} desk phones can search</div></div>')
-        with st.container(key="card-login"):
-            locked_until = st.session_state.get("locked_until", 0)
-            if time.time() < locked_until:
-                st.error(f"Too many attempts – try again in {int(locked_until - time.time())} seconds.")
-                return
-            with st.form("login"):
-                user = st.text_input("Username").strip().lower()
-                pw = st.text_input("Password", type="password")
-                ok = st.form_submit_button("Sign in", **FULL_WIDTH)
-            if ok:
-                admin_pw = cfg("app", "admin_password")
-                t = tenants().get(user)
-                sm = staff().get(user)
-                if user == "admin" and admin_pw and hmac.compare_digest(pw, str(admin_pw)):
-                    st.session_state.update(role="admin", tenant=None, who="admin", owner=True)
-                    st.rerun()
-                elif sm and not sm.get("disabled") and check_password(pw, sm.get("password_hash", "")):
-                    st.session_state.update(role="admin", tenant=None, who=user, owner=False)
-                    st.rerun()
-                elif t and t.get("password_hash") and check_password(pw, t["password_hash"]) and not t.get("disabled"):
-                    st.session_state.update(role="tenant", tenant=user, who=user)
-                    st.rerun()
-                else:
-                    n = st.session_state.get("fails", 0) + 1
-                    st.session_state["fails"] = n
-                    if n >= 5:
-                        st.session_state["locked_until"] = time.time() + 120
-                        st.session_state["fails"] = 0
-                    st.error("Username or password not recognised.")
-        st.caption(f"Need help? Contact {b['name']}: {support_line(b)}")
-
-
-# ============================================================ PBX helpers
-def load_contacts(client, dn, force=False):
-    key = f"contacts::{id(client)}::{dn}"
-    if force or key not in st.session_state:
-        st.session_state[key] = client.list_contacts(dn)
-    return st.session_state[key]
-
-
-def publish(client, dn, changes, apply=True, wave_dept=None) -> dict:
-    ops = ([("remove", c) for c in changes["remove"]] + [("update", c) for c in changes["update"]]
-           + [("add", c) for c in changes["add"]])
-    errors, done = [], 0
-    bar = st.progress(0.0, text="Publishing to the phone system…")
-    for i, (kind, c) in enumerate(ops, 1):
-        try:
-            if kind in ("remove", "update"):
-                client.delete_contact(dn, c["accountnumber"])
-            if kind in ("add", "update"):
-                client.add_contact(dn, c)
-            done += 1
-        except (UCMError, Exception) as e:  # keep going, report at the end
-            errors.append({"Contact": c.get("calleridname"), "Number": c.get("accountnumber"), "Action": kind, "Error": str(e)[:160]})
-        bar.progress(i / max(len(ops), 1), text=f"Publishing… {i}/{len(ops)}")
-    client.refresh_phonebook(dn)
-    wave_res = None
-    if wave_dept:
-        bar.progress(1.0, text="Updating Wave contacts…")
-        try:
-            wave_res = wv.sync(client, int(wave_dept), client.list_contacts(dn))
-            for e in wave_res["errors"]:
-                errors.append({"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]})
-        except Exception as e:
-            errors.append({"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]})
-    applied = False
-    if apply and (done or (wave_res and (wave_res["added"] or wave_res["updated"] or wave_res["removed"]))):
-        try:
-            client.apply_changes()
-            applied = True
-        except Exception as e:
-            errors.append({"Contact": "-", "Number": "-", "Action": "apply", "Error": str(e)[:160]})
-    bar.empty()
-    return {"done": done, "errors": errors, "applied": applied, "at": time.strftime("%H:%M"), "wave": wave_res}
-
-
-# ============================================================ tenant view
-def tenant_view(slug: str, as_admin=False):
-    t = tenants().get(slug, {})
-    prefix = t.get("phonebook", slug)
-    dn = dn_for(prefix)
-    name = t.get("name", slug)
-    pid = tenant_pbx(slug)
-    client = get_client(pid)
-    hero_slot = st.empty()
-
-    if as_admin:
-        if st.button("← Back to admin"):
-            st.session_state.pop("admin_as", None)
-            st.rerun()
-
-    pending = st.session_state.get(f"pending::{slug}")
-    result = st.session_state.get(f"result::{slug}")
-
-    online = True
-    contacts = []
-    try:
-        if client is None:
-            raise UCMError("this customer's phone system isn't set up in Secrets")
-        contacts = load_contacts(client, dn)
-    except Exception as e:
-        online = False
-        st.error(f"Couldn't reach the phone system just now. Please try again shortly. ({str(e)[:120]})")
-
-    # ---------------------------------------------------- 01 current phone book
-    with st.container(key="card-current"):
-        c1, c2, c3 = st.columns([3, 1, 1])
-        with c1:
-            section_header("01", "Your phone book", f"{len(contacts)} contacts your phones can search right now")
-        with c2:
-            if st.button("↻ Refresh", key="refresh", **FULL_WIDTH):
-                st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
-                st.rerun()
-        with c3:
-            st.download_button("Download CSV", pb.export_csv(contacts), file_name=f"{prefix}-phonebook.csv",
-                               mime="text/csv", disabled=not contacts, **FULL_WIDTH)
-        if contacts:
-            q = st.text_input("Search", placeholder="Name, company or number", label_visibility="collapsed")
-            df = pb.to_display(contacts)
-            if q:
-                ql = q.lower()
-                df = df[df.apply(lambda r: ql in " ".join(map(str, r.values)).lower(), axis=1)]
-            show_df(df, height=min(420, 38 + 35 * max(len(df), 1)))
-        elif online:
-            empty_state(ICON_BOOK, "Your phone book is empty", [
-                "Download the template below and fill in your contacts",
-                "Upload it in step 02",
-                "Check the changes and press Publish – your phones update straight away",
-            ])
-
-    # ---------------------------------------------------- 02 make changes
-    with st.container(key="card-changes"):
-        section_header("02", "Make changes", "Upload a spreadsheet, or edit your contacts online")
-        tab_up, tab_edit = st.tabs(["Upload a file", "Edit online"])
-        with tab_up:
-            a, b = st.columns([2, 1])
-            with a:
-                up = st.file_uploader("CSV or Excel file", type=["csv", "xlsx", "xls"], key=f"up::{slug}::{st.session_state.get('up_gen', 0)}")
-            with b:
-                st.download_button("Download template", pb.template_csv(), file_name="phonebook-template.csv", mime="text/csv", **FULL_WIDTH)
-                mode = st.radio("When I upload", ["Replace my whole phone book", "Only add or update contacts"],
-                                key="upmode", help="Replace removes anyone who isn't in your file.")
-            if up is not None:
-                try:
-                    raw = pb.read_upload(up)
-                    mapping, unused = pb.map_columns(raw)
-                    if "accountnumber" not in mapping and "mobilenumber" not in mapping:
-                        st.error("We couldn't find a phone number column. Please use the template's column names (Name, Company, Number, Mobile…).")
-                    else:
-                        found = ", ".join(pb.DISPLAY[f] + (f" ← “{mapping[f]}”" if pb.DISPLAY[f] != mapping[f] else "") for f in mapping)
-                        st.caption(f"Columns found: {found}" + (f" · Ignored: {', '.join(map(str, unused))}" if unused else ""))
-                        if st.button("Check my file", type="primary", key="check_file"):
-                            good, problems = pb.normalise(raw, mapping)
-                            st.session_state[f"pending::{slug}"] = {
-                                "contacts": good, "problems": problems, "replace": mode.startswith("Replace"),
-                                "source": f"file “{up.name}”"}
-                            st.session_state.pop(f"result::{slug}", None)
-                            st.rerun()
-                except Exception as e:
-                    st.error(f"Couldn't read that file: {e}")
-        with tab_edit:
-            st.caption("Change, add (bottom row) or delete rows, then press Review my edits. Nothing changes on your phones until you publish.")
-            edit_cols = ["calleridname", "department", "accountnumber", "mobilenumber", "homenumber", "email", "position"]
-            edited = st.data_editor(pb.to_display(contacts, edit_cols), num_rows="dynamic", hide_index=True,
-                                    key=f"editor::{slug}::{st.session_state.get('ed_gen', 0)}", **FULL_WIDTH)
-            if st.button("Review my edits", type="primary", key="review_edits"):
-                rev = {v: k for k, v in pb.DISPLAY.items()}
-                good, problems = pb.normalise(edited.fillna(""), {rev[c]: c for c in edited.columns})
-                st.session_state[f"pending::{slug}"] = {"contacts": good, "problems": problems, "replace": True, "source": "online edits"}
-                st.session_state.pop(f"result::{slug}", None)
-                st.rerun()
-
-    # ---------------------------------------------------- 03 review & publish
-    changes = None
-    with st.container(key="card-review"):
-        section_header("03", "Review & publish", "Nothing changes on your phones until you press Publish")
-        if result:
-            if result["errors"]:
-                st.warning(f"Published {result['done']} change(s) at {result['at']}, but {len(result['errors'])} didn't go through:")
-                show_df(pd.DataFrame(result["errors"]))
-            else:
-                st.success(f"Done – {result['done']} change(s) published at {result['at']}. Your phones will see them on their next search."
-                           + (" Your Wave app contacts have been updated too." if result.get("wave") else ""))
-            if result["done"] and not result["applied"]:
-                st.info("Changes are saved on the phone system and will go live after the next system update.")
-        if not pending:
-            if not result:
-                empty_state(ICON_UPLOAD, "No changes waiting", [
-                    "Upload a file or edit your contacts online in step 02",
-                    "We'll show you exactly what will be added, changed and removed",
-                    "Press Publish to send it to your phones",
-                ])
+def dn_for(prefix: str) -> str:
+    return f"ou={prefix},{BASE_DN}"
+
+
+@dataclass
+class Endpoint:
+    mode: str  # "api" or "cgi"
+    url: str
+
+
+def candidate_endpoints(base_url: str) -> list[Endpoint]:
+    p = urlparse(base_url if "://" in base_url else "https://" + base_url)
+    root = f"{p.scheme}://{p.netloc}"
+    host = p.hostname
+    # GCC boxes: /ucm/cgi · stand-alone UCMs (often on port 8089): /cgi
+    return [Endpoint("cgi", f"{root}/ucm/cgi"), Endpoint("cgi", f"{root}/cgi")]
+
+
+class UCMClient:
+    def __init__(self, base_url: str, username: str, password: str,
+                 endpoint: str | None = None, mode: str | None = None,
+                 verify_tls: bool = False, timeout: int = 20):
+        self.base_url = base_url.rstrip("/")
+        self.username = username
+        self.password = password
+        self.verify = verify_tls
+        self.timeout = timeout
+        self.http = requests.Session()
+        self.cookie: str | None = None
+        self.endpoint: Endpoint | None = Endpoint(mode or "api", endpoint) if endpoint else None
+        self.lock = threading.RLock()
+        self.last_probe: list[str] = []
+        self.auth: dict = {}
+        self.bad_login = ""
+        self.bad_login_at = 0.0
+        self.last_http = None
+
+    # ------------------------------------------------------------ transport
+    def _send(self, ep: Endpoint, payload: dict) -> dict:
+        payload = {k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in payload.items()}
+        if ep.mode == "api":
+            r = self.http.post(ep.url, json={"request": payload}, verify=self.verify, timeout=self.timeout)
         else:
-            changes = pb.diff(contacts, pending["contacts"], pending["replace"])
-            n_changes = len(changes["add"]) + len(changes["update"]) + len(changes["remove"])
-            render_html(
-                f'<div style="margin-bottom:10px">From {esc(pending["source"])}: '
-                + chip(f"{len(changes['add'])} new", "good") + chip(f"{len(changes['update'])} changed", "accent")
-                + chip(f"{len(changes['remove'])} removed", "bad" if changes["remove"] else "")
-                + chip(f"{len(changes['same'])} unchanged")
-                + (chip(f"{len(pending['problems'])} skipped", "warn") if pending["problems"] else "") + "</div>")
-            tabs = st.tabs(["New", "Changed", "Removed", "Skipped rows"])
-            for tab, key in zip(tabs[:3], ["add", "update", "remove"]):
-                with tab:
-                    if changes[key]:
-                        show_df(pb.to_display(changes[key]), height=min(320, 38 + 35 * len(changes[key])))
-                    else:
-                        st.caption("Nothing here.")
-            with tabs[3]:
-                if pending["problems"]:
-                    st.caption("These rows won't be published. Fix them in your file and upload again if you need them.")
-                    show_df(pd.DataFrame(pending["problems"]))
-                else:
-                    st.caption("Every row was fine.")
-
-            risky = pending["replace"] and len(contacts) >= 5 and len(changes["remove"]) > len(contacts) * 0.5
-            confirmed = True
-            if risky:
-                st.warning(f"This will remove {len(changes['remove'])} of your {len(contacts)} existing contacts.")
-                confirmed = st.checkbox("Yes, I want to remove them", key="confirm_remove")
-            b1, b2, _ = st.columns([1.2, 1, 3])
-            with b1:
-                go = st.button(f"Publish {n_changes} change{'s' if n_changes != 1 else ''}", type="primary",
-                               disabled=(n_changes == 0 or not confirmed or not online), **FULL_WIDTH)
-            with b2:
-                if st.button("Discard", **FULL_WIDTH):
-                    st.session_state.pop(f"pending::{slug}", None)
-                    st.session_state["up_gen"] = st.session_state.get("up_gen", 0) + 1
-                    st.rerun()
-            if go:
-                res = publish(client, dn, changes, auto_apply(pid), t.get("wave_dept_id"))
-                st.session_state[f"result::{slug}"] = res
-                st.session_state.pop(f"pending::{slug}", None)
-                st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
-                st.session_state["up_gen"] = st.session_state.get("up_gen", 0) + 1
-                st.session_state["ed_gen"] = st.session_state.get("ed_gen", 0) + 1
-                st.rerun()
-
-    # ---------------------------------------------------- 04 phone setup
-    with st.container(key="card-setup"):
-        section_header("04", "Set up your phones", "The settings that point your desk phones at this phone book")
-        with st.expander("Show phone settings", expanded=False):
-            phone_setup_panel(slug, admin=as_admin, key=f"tv::{slug}")
-
-    # hero last so the stepper reflects this run
-    steps = [("Prepare", "done" if pending or result else "active"),
-             ("Review", "done" if result and not pending else ("active" if pending else "")),
-             ("Publish", "done" if result and not pending else "")]
-    hero(hero_slot, f"{brand_of(slug)['name']} · {name} · {'admin view' if as_admin else 'connected'}" if online
-         else f"{brand_of(slug)['name']} · {name} · offline",
-         "Your shared", "phone book", "Keep the contacts on your desk phones up to date – no support ticket needed.",
-         steps, online)
-
-    if not as_admin:
-        with st.sidebar:
-            sidebar_brand(brand_of(slug)["name"])
-            render_html(f'<div class="pe-status">Company<b>{esc(name)}</b></div>'
-                        f'<div class="pe-status">Phone system<b><span class="d{"" if online else " off"}"></span>{"Online" if online else "Offline"}</b></div>'
-                        f'<div class="pe-status">Contacts<b>{len(contacts)}</b></div>')
-            st.write("")
-            st.caption(f"Questions? {brand_of(slug)['name']}: {support_line(brand_of(slug))}")
-            if st.button("Log out", **FULL_WIDTH):
-                st.session_state.clear()
-                st.rerun()
-
-
-def sidebar_brand(label=None):
-    render_html(f'<div class="pe-brand"><div class="pe-logo">{ICON_BOOK}</div><div><div class="n">Phone Book Manager</div>'
-                f'<div class="tg">{esc(label or BRAND)}</div></div></div>')
-
-
-# ============================================================ admin view
-def ldap_settings(prefix: str, pid: str) -> dict:
-    p = pbxs().get(pid, {})
-    host = p.get("ldap_server") or urlparse(_url(p)).hostname or "your-pbx"
-    return {
-        "host": host, "port": str(p.get("ldap_port", 389)), "tls": p.get("ldap_tls", "LDAP"),
-        "base": dn_for(prefix),
-        "user": p.get("bind_dn", f"cn=admin,{BASE_DN}"),
-        "password": p.get("bind_password", ""),
-        "name_filter": "(|(CallerIDName=%)(FirstName=%)(LastName=%)(Department=%))",
-        "number_filter": "(|(AccountNumber=%)(MobileNumber=%)(HomeNumber=%))",
-        "name_attr": "CallerIDName Department",
-        "number_attr": "AccountNumber MobileNumber HomeNumber",
-        "display": "%CallerIDName",
-    }
-
-
-def settings_table(rows):
-    body = "".join(f"<tr><td>{esc(k)}</td><td><code>{esc(v)}</code></td></tr>" for k, v in rows)
-    render_html(f'<table class="pe-settings">{body}</table>')
-
-
-def toml_str(v: str) -> str:
-    v = str(v)
-    return f"'{v}'" if '"' in v or "\\" in v else f'"{v}"'
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def _pbx_status(pid, key):
-    """(online, {dn: count}, error) – cached for a minute so the admin pages stay quick."""
-    client = get_client(pid)
-    if client is None:
-        return False, {}, "not set up"
-    try:
-        return True, client.phonebook_counts(), ""
-    except Exception as e:
-        if "Paused" in str(e) or getattr(e, "status", None) in (-37, -121, -45, -68):
-            return False, {}, str(e)[:250]
-        try:  # one fresh retry – covers an expired PBX session or a network blip
-            if hasattr(client, "auth"):
-                client.cookie = None
-            return True, client.phonebook_counts(), ""
-        except Exception as e2:
-            return False, {}, str(e2)[:250]
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def _root_extensions(pid, key):
-    """Extensions sitting in the top-level department of a SHARED PBX – their Wave users can see every customer."""
-    client = get_client(pid)
-    if client is None or not hasattr(client, "list_departments"):
-        return []
-    try:
-        depts = client.list_departments()
-        if len([d for d in depts if d["id"] != 1]) < 2:   # not shared – nothing to flag
-            return []
-        return [u for u in client.list_extension_users() if u["department_id"] == 1]
-    except Exception:
-        return []
-
-
-def root_extensions(pid):
-    p = pbxs().get(pid, {})
-    return _root_extensions(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
-                                  VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
-
-
-def pbx_status(pid):
-    p = pbxs().get(pid, {})
-    return _pbx_status(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
-                             VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
-
-
-def _apply_if(pid, client):
-    if auto_apply(pid):
+            headers = {}
+            # Only hand-set a cookie header if the PBX didn't give us real HTTP cookies
+            if payload.get("cookie") and not len(self.http.cookies):
+                headers["Cookie"] = f"session-identify={payload['cookie']}"
+            r = self.http.post(ep.url, data=payload, headers=headers, verify=self.verify, timeout=self.timeout)
+        r.raise_for_status()
+        self.last_http = r
         try:
-            client.apply_changes()
-        except Exception:
+            return r.json()
+        except ValueError:
+            raise UCMError(f"PBX returned non-JSON from {ep.url} (HTTP {r.status_code})")
+
+    SESSION_KEYS = ("cookie", "session_name", "session", "sid", "session_id")
+
+    def _login_on(self, ep: Endpoint) -> dict:
+        """Returns the extra parameters every later request needs (e.g. {"cookie": ...})."""
+        self.http.cookies.clear()
+        ch = self._send(ep, {"action": "challenge", "user": self.username, "version": "1.0"})
+        if ch.get("status") != 0:
+            raise UCMError(f"challenge failed: {self._explain(ch.get('status'))}", ch.get("status"))
+        challenge = (ch.get("response") or {}).get("challenge")
+        if not challenge:
+            raise UCMError("challenge returned no challenge string")
+        token = hashlib.md5((challenge + self.password).encode()).hexdigest()
+        lg = self._send(ep, {"action": "login", "user": self.username, "token": token})
+        if lg.get("status") != 0:
+            left = (lg.get("response") or {}).get("remain_num") if isinstance(lg.get("response"), dict) else None
+            raise UCMError(f"login failed: {self._explain(lg.get('status'))}"
+                           + (f" – {left} attempt(s) left before the PBX locks this login" if left not in (None, "") else ""),
+                           lg.get("status"))
+        resp = lg.get("response") or {}
+        if isinstance(resp, dict) and resp.get("need_mfa") == "yes":
+            raise UCMError("login needs two-factor (MFA) for this user – use a user without MFA")
+        auth = {k: str(resp[k]) for k in self.SESSION_KEYS if isinstance(resp, dict) and resp.get(k)}
+        for k in self.SESSION_KEYS:  # sometimes it sits at the top level
+            if lg.get(k) and k not in auth:
+                auth[k] = str(lg[k])
+        if not auth and not len(self.http.cookies):
+            keys = ", ".join(resp.keys()) if isinstance(resp, dict) else type(resp).__name__
+            raise UCMError(f"logged in but no session found. Reply fields: [{keys}] · "
+                           f"top-level: [{', '.join(lg.keys())}] · "
+                           f"Set-Cookie names: [{', '.join(self.last_http.cookies.keys())}]")
+        return auth
+
+    BAD_LOGIN = (-37, -121, -45, -68)
+
+    def login(self, force: bool = False) -> Endpoint:
+        with self.lock:
+            # After a wrong password, don't keep retrying on every page load (that can lock the PBX login)
+            if not force and self.bad_login and time.time() - self.bad_login_at < 900:
+                raise UCMError(f"Paused after a failed login – check the password, then press Test connection. ({self.bad_login})")
+            tries = [self.endpoint] if self.endpoint else candidate_endpoints(self.base_url)
+            self.last_probe = []
+            last_err = None
+            for ep in tries:
+                try:
+                    auth = self._login_on(ep)
+                    # Logging in isn't enough: the official API user can't manage phonebooks (status -47),
+                    # so prove we can list them before settling on this endpoint.
+                    probe = self._send(ep, {"action": "listPhonebookDn", "options": "dn", **auth})
+                    if probe.get("status") != 0:
+                        raise UCMError(f"logged in (session via {', '.join(auth) or 'http cookie'}), but "
+                                       f"listPhonebookDn gave {self._explain(probe.get('status'))}", probe.get("status"))
+                    self.auth, self.endpoint, self.bad_login = auth, ep, ""
+                    self.cookie = "ok"
+                    self.last_probe.append(f"✔ {ep.mode.upper()} {ep.url} (session via {', '.join(auth) or 'http cookie'})")
+                    return ep
+                except (requests.RequestException, UCMError) as e:
+                    last_err = e
+                    if isinstance(e, UCMError) and e.status in self.BAD_LOGIN:
+                        self.bad_login, self.bad_login_at = str(e), time.time()
+                        self.last_probe.append(f"✘ {ep.mode.upper()} {ep.url} – {str(e)[:300]}")
+                        raise UCMError(f"Could not log in to the PBX: {e}", e.status)
+                    self.last_probe.append(f"✘ {ep.mode.upper()} {ep.url} – {str(e)[:300]}")
+            raise UCMError(f"Could not log in to the PBX. Last error: {last_err}")
+
+    def call(self, action: str, **params) -> dict:
+        with self.lock:
+            for attempt in (1, 2):
+                if not self.cookie or not self.endpoint:
+                    self.login()
+                payload = {"action": action, **params, **self.auth}
+                res = self._send(self.endpoint, payload)
+                status = res.get("status")
+                if status in (-6, -7) and attempt == 1:  # session expired -> re-login once
+                    self.cookie = None
+                    continue
+                if status != 0:
+                    raise UCMError(f"{action}: {self._explain(status)}", status)
+                return res.get("response") or {}
+        raise UCMError(f"{action}: session could not be re-established")
+
+    @staticmethod
+    def _explain(status) -> str:
+        return f"status {status}" + (f" ({STATUS_HINTS[status]})" if status in STATUS_HINTS else "")
+
+    # ------------------------------------------------------------ phonebooks
+    def list_phonebooks(self) -> list[dict]:
+        out, page = [], 1
+        while True:
+            r = self.call("listPhonebookDn", item_num="100", sidx="id", sord="asc", page=str(page))
+            rows = r.get("ldap_phonebooks") or []
+            if isinstance(rows, dict):
+                rows = [rows]
+            out.extend(rows)
+            if page >= int(r.get("total_page") or 1):
+                return out
+            page += 1
+
+    def phonebook_dns(self) -> list[str]:
+        return [str(r.get("dn")) for r in self.list_phonebooks() if isinstance(r, dict) and r.get("dn")]
+
+    def phonebook_counts(self) -> dict[str, int]:
+        """{dn: contact count} – rows look like {id, dn, prefix, count, isSpecial}."""
+        return {str(r.get("dn")): int(r.get("count") or 0)
+                for r in self.list_phonebooks() if isinstance(r, dict) and r.get("dn")}
+
+    def ensure_phonebook(self, prefix: str) -> bool:
+        """Create ou=<prefix> if missing. Returns True if it was created."""
+        dn = dn_for(prefix)
+        if dn.lower() in {d.lower() for d in self.phonebook_dns()}:
+            return False
+        self.call("addPhonebook", dn_id="", phonebook_prefix=prefix, ldap_phonebooks=dn)
+        try:
+            self.call("phonebookAdd", phonebook_add=dn)
+        except UCMError:
+            pass  # the web page fires this too; failures are non-fatal
+        return True
+
+    # ------------------------------------------------------------ contacts
+    def list_contacts(self, dn: str) -> list[dict]:
+        out, page = [], 1
+        while True:
+            r = self.call("listLDAPContacts", phonebook_dn=dn, page=str(page),
+                          item_num="200", sord="asc", sidx="accountnumber")
+            rows = r.get("phonebook_dn") or []
+            out.extend({f: str(row.get(f) or "") for f in FIELDS} for row in rows)
+            if page >= int(r.get("total_page") or 1):
+                return out
+            page += 1
+
+    def add_contact(self, dn: str, contact: dict):
+        self._guard(dn)
+        self.call("addContact", phonebook_dn=dn, **{f: contact.get(f, "") or "" for f in FIELDS})
+
+    def delete_contact(self, dn: str, accountnumber: str):
+        self._guard(dn)
+        self.call("deleteContact", ldap_contacts={"phonebook_dn": dn, "accountnumber": accountnumber})
+
+    def refresh_phonebook(self, dn: str):
+        try:
+            self.call("phonebookUpdate", phonebook_update=dn)
+        except UCMError:
             pass
 
-
-def wave_panel(slug: str, t: dict):
-    """Link a customer's phone book to their PBX department so Wave shows only their contacts."""
-    pid = tenant_pbx(slug)
-    client = get_client(pid)
-    dn = dn_for(t.get("phonebook", slug))
-    render_html('<div class="pe-section" style="margin-top:14px"><div class="badge">W</div><div><div class="t">Wave contacts</div>'
-                '<div class="s">Mirror this phone book into the customer\'s department so their Wave app shows only their contacts</div></div></div>')
-    if client is None:
-        st.caption("This customer's phone system isn't set up.")
-        return
-    try:
-        depts = client.list_departments()
-    except Exception as e:
-        st.error(f"Couldn't read departments from the PBX: {e}")
-        return
-    dmap = {d["id"]: d for d in depts}
-    linked = t.get("wave_dept_id")
-
-    if linked and int(linked) in dmap:
-        d = dmap[int(linked)]
-        try:
-            users = client.list_extension_users()
-            n_wave = len(client.list_external(d["id"]))
-        except Exception as e:
-            users, n_wave = [], "?"
-            st.error(str(e))
-        members = [u for u in users if u["department_id"] == d["id"]]
-        st.success(f"Linked to department **{d['name']}** · {len(members)} extension(s) · {n_wave} Wave contact(s). "
-                   "Every publish now updates their Wave contacts too.")
-        if d["policy_id"] != 3:
-            st.warning("This department's Contact Privileges aren't 'Department & Sub-Department Contacts', so its users may see "
-                       "other customers. Change it on the PBX: Contacts → Department Management → edit.")
-        c1, c2 = st.columns(2)
-        with c1:
-            if st.button("Sync to Wave now", key=f"wsync::{slug}", **FULL_WIDTH):
-                with st.spinner("Updating Wave contacts…"):
-                    r = wv.sync(client, d["id"], client.list_contacts(dn))
-                    _apply_if(pid, client)
-                st.success(f"Wave: {r['added']} added, {r['updated']} updated, {r['removed']} removed, {r['same']} already right.")
-                for e in r["errors"][:10]:
-                    st.caption(f"⚠ {e}")
-        with c2:
-            if st.button("Unlink (keeps Wave contacts)", key=f"wunlink::{slug}", **FULL_WIDTH):
-                save(lambda dd: [dd["tenants"][slug].pop(k, None) for k in ("wave_dept_id", "wave_dept_name")], f"Unlink Wave for {slug}")
-                st.rerun()
-        with st.expander(f"Extensions in {d['name']} ({len(members)})"):
-            if members:
-                st.caption(", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(members, key=lambda x: x["extension"])))
-            rng = st.text_input("Move extensions into this department", placeholder="e.g. 2000-2010, 2015", key=f"wext::{slug}")
-            want = wv.parse_extensions(rng)
-            found = [u for u in users if u["extension"] in want]
-            if want:
-                others = [u for u in found if u["department_id"] not in (1, d["id"])]
-                st.caption(f"{len(found)} of {len(want)} extension(s) found on this PBX."
-                           + (f" {len(others)} are currently in another customer's department: "
-                              + ", ".join(f"{u['extension']} ({dmap.get(u['department_id'], {}).get('name', '?')})" for u in others) if others else ""))
-            if st.button("Move them", key=f"wmove::{slug}", disabled=not found):
-                client.move_users_to_department([u["user_id"] for u in found], d["id"])
-                _apply_if(pid, client)
-                st.success(f"Moved {len(found)} extension(s) into {d['name']}.")
-        return
-
-    if linked:
-        st.warning("The department this customer was linked to no longer exists on the PBX – link it again below.")
-    choices = [d for d in depts if d["id"] != 1]
-    new_name = wv.dept_name_for(t.get("name", slug))
-    norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())
-    guess = next((d["id"] for d in choices if norm(d["name"]) in (norm(t.get("name", "")), norm(slug), norm(new_name))), "new")
-    opts = ["new"] + [d["id"] for d in choices]
-    pick = st.selectbox("Their department on the PBX", opts, index=opts.index(guess),
-                        format_func=lambda k: f"➕ Create a new department: {new_name}" if k == "new"
-                        else f"{dmap[k]['name']} ({dmap[k]['users']} member{'s' if dmap[k]['users'] != 1 else ''})",
-                        key=f"wpick::{slug}")
-    if st.button("Preview", key=f"wprev::{slug}"):
-        try:
-            book = client.list_contacts(dn)
-            existing = [] if pick == "new" else client.list_external(int(pick))
-            st.session_state[f"wpv::{slug}"] = {"pick": pick, "pv": wv.merge_preview(book, existing), "book": len(book)}
-        except Exception as e:
-            st.error(str(e))
-    pvs = st.session_state.get(f"wpv::{slug}")
-    if pvs and pvs["pick"] == pick:
-        pv = pvs["pv"]
-        st.info(
-            (f"New department **{new_name}** will be created (only its own members can see it). " if pick == "new" else
-             f"**{dmap[int(pick)]['name']}** has {pv['wave_before']} Wave contact(s) now. ")
-            + (f"{len(pv['to_book'])} of them aren't in the phone book yet and will be **added to it** – nothing is deleted. " if pv["to_book"] else "")
-            + (f"{len(pv['dupes'])} duplicate number(s) will be tidied up. " if pv["dupes"] else "")
-            + f"Afterwards the phone book has **{pv['book_after']}** contacts and Wave will match it exactly.")
-        if st.button("Link & sync now", type="primary", key=f"wgo::{slug}"):
-            with st.spinner("Linking…"):
-                try:
-                    dept_id = client.add_department(new_name) if pick == "new" else int(pick)
-                    errs = []
-                    for c in pv["to_book"]:
-                        try:
-                            client.add_contact(dn, c)
-                        except Exception as e:
-                            errs.append(f"{c['calleridname']} ({c['accountnumber']}): {e}")
-                    client.refresh_phonebook(dn)
-                    r = wv.sync(client, dept_id, client.list_contacts(dn))
-                    _apply_if(pid, client)
-                    dname = new_name if pick == "new" else dmap[int(pick)]["name"]
-                    save(lambda dd: dd["tenants"][slug].update(wave_dept_id=dept_id, wave_dept_name=dname), f"Link {slug} to Wave department {dname}")
-                    st.session_state.pop(f"wpv::{slug}", None)
-                    st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
-                    st.session_state["wave_done"] = (f"Linked to {dname}. Phone book +{len(pv['to_book'])}; Wave: {r['added']} added, "
-                                                     f"{r['updated']} updated, {r['removed']} tidied.", errs + r["errors"])
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Couldn't link: {e}")
-    if st.session_state.get("wave_done"):
-        msg, errs = st.session_state.pop("wave_done")
-        st.success(msg)
-        for e in errs[:10]:
-            st.caption(f"⚠ {e}")
+    def apply_changes(self):
+        self.call("applyChanges")
 
 
-def phone_setup_panel(slug: str, admin: bool, key: str):
-    """Yealink / Grandstream LDAP settings for one customer. Customers never see the LDAP password."""
-    t = tenants().get(slug, {})
-    pid = tenant_pbx(slug)
-    s = ldap_settings(t.get("phonebook", slug), pid)
-    label = t.get("name", slug)
-    if admin:
-        st.caption(f"Phone system: {pbx_label(pid)}")
-        show_pw = st.toggle("Show LDAP password", value=False, key=f"{key}::pw") if s["password"] else False
-        pw_txt = s["password"] if show_pw else ("•••••••• (LDAP root password)" if s["password"]
-                                                else "LDAP Root Password from this PBX's LDAP Server page")
-        pw_copy = s["password"] if show_pw else "<LDAP password>"
-    elif pbxs().get(pid, {}).get("show_ldap_password") and s["password"]:
-        show_pw = True   # switched on per PBX by an admin (Phone systems tab)
-        pw_txt = pw_copy = s["password"]
-    else:
-        show_pw = False
-        b = brand_of(slug)
-        pw_txt = f"Set by {b['name']} support – {support_line(b)}"
-        pw_copy = f"(ask {b['name']} support)"
-    yealink = [
-        ("LDAP Enable", "ON"), ("LDAP Label", label),
-        ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
-        ("LDAP TLS Mode", s["tls"]), ("LDAP Server Address", s["host"]), ("Port", s["port"]),
-        ("LDAP Username", s["user"]), ("LDAP Password", pw_txt), ("LDAP Base", s["base"]),
-        ("Max Hits", "50"), ("LDAP Name Attributes", s["name_attr"]),
-        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Display Name", s["display"]),
-        ("Protocol", "Version 3"), ("LDAP Lookup for Incoming Call", "ON"),
-    ]
-    grandstream = [
-        ("Connection Mode", s["tls"]), ("Server Address", s["host"]), ("Port", s["port"]),
-        ("Base DN", s["base"]), ("User Name", s["user"]), ("Password", pw_txt),
-        ("LDAP Number Filter", s["number_filter"]), ("LDAP Name Filter", s["name_filter"]),
-        ("LDAP Version", "Version 3"), ("LDAP Name Attributes", s["name_attr"]),
-        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Displaying Name Attributes", "CallerIDName"),
-        ("Max Hits", "50"), ("LDAP Lookup for Incoming Call", "Yes"),
-    ]
+    # ------------------------------------------------------------ Wave: departments & external contacts
+    # Taken from the PBX's Contacts pages (GCC6010, Dec 2026):
+    #   listDepartment, addDepartment, listExternalCloudUsers, updateUsersDepartment,
+    #   listExternalContact, addExternalContact, updateExternalContact, deleteExternalContact
+    def list_departments(self) -> list[dict]:
+        rows = self.call("listDepartment").get("local_department_info") or []
+        return [{"id": int(r.get("department_id") or 0), "name": str(r.get("name") or "").strip() or "Enterprise Root Directory",
+                 "father_id": int(r.get("father_id") or 0), "policy_id": int(r.get("policy_id") or 0),
+                 "users": int(r.get("users_cnt") or 0)} for r in rows]
 
-    dp750 = [
-        ("LDAP Protocol", s["tls"]), ("Server Address", s["host"]), ("Port", s["port"]),
-        ("Base DN", s["base"]), ("User Name", s["user"]), ("Password", pw_txt),
-        ("First Name Attribute", "CallerIDName"), ("Last Name Attribute", "LastName"),
-        ("Work Number Attribute", "AccountNumber"), ("Mobile Number Attribute", "MobileNumber"),
-        ("Home Number Attribute", "HomeNumber"),
-        ("LDAP Filter", "(AccountNumber=*)"),
-        ("LDAP Name Attributes", s["name_attr"]), ("LDAP Number Attributes", s["number_attr"]),
-        ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
-        ("LDAP Display Name", s["display"]), ("LDAP Version", "Version 3"),
-        ("Max. Hits", "50"), ("Search Timeout", "30"), ("LDAP Lookup", "Incoming and outgoing calls"),
-    ]
+    def add_department(self, name: str, policy_id: int = 3, father_id: int = 1) -> int:
+        """policy 3 = 'Department & Sub-Department Contacts' (each customer only sees their own)."""
+        name = name.strip()[:60]
+        self.call("addDepartment", name=name, policy_id=str(policy_id), father_id=str(father_id), dept_auth="", type="0")
+        for d in self.list_departments():
+            if d["name"] == name and d["father_id"] == father_id:
+                return d["id"]
+        raise UCMError(f"Department '{name}' was created but couldn't be found afterwards")
 
-    def as_text(rows):
-        return "\n".join(f"{k}: {pw_copy if k in ('LDAP Password', 'Password') else v}" for k, v in rows)
+    def list_extension_users(self) -> list[dict]:
+        rows = self.call("listExternalCloudUsers").get("local_users") or []
+        return [{"user_id": int(r.get("user_id") or 0), "extension": str(r.get("user_name") or ""),
+                 "department_id": int(r.get("department_id") or 0),
+                 "name": " ".join(x for x in (r.get("first_name"), r.get("last_name")) if x)} for r in rows]
 
-    ty, tg, td = st.tabs(["Yealink", "Grandstream GRP26", "Grandstream DP750 / DP752 (DECT)"])
-    with ty:
-        st.caption("On the phone's web page: **Directory → LDAP**. Fill in these fields, leave anything else as it is, press Confirm.")
-        settings_table(yealink)
-        st.caption("Then **Directory → Settings**: move LDAP into the enabled Directory list and into *Search Source List in Dialing*.")
-        with st.expander("Copy all as text"):
-            st.code(as_text(yealink), language="text")
-        if admin:
-            with st.expander("Yealink auto-provisioning (.cfg) lines"):
-                st.code("\n".join([
-                    "ldap.enable = 1", f"ldap.name_filter = {s['name_filter']}", f"ldap.number_filter = {s['number_filter']}",
-                    f"ldap.tls_mode = {1 if str(s['tls']).upper() == 'LDAPS' else 0}", f"ldap.host = {s['host']}", f"ldap.port = {s['port']}",
-                    f"ldap.base = {s['base']}", f"ldap.user = {s['user']}", f"ldap.password = {pw_copy}",
-                    "ldap.max_hits = 50", f"ldap.name_attr = {s['name_attr']}", f"ldap.numb_attr = {s['number_attr']}",
-                    f"ldap.display_name = {s['display']}", "ldap.version = 3", "ldap.call_in_lookup = 1", "ldap.ldap_sort = 1",
-                ]), language="ini")
-    with tg:
-        st.caption("On the phone's web page: **Phonebook → LDAP**. Fill in these fields and Save & Apply.")
-        settings_table(grandstream)
-        with st.expander("Copy all as text"):
-            st.code(as_text(grandstream), language="text")
-    with td:
-        st.caption("On the **DP750/DP752 base station's** web page: **Phonebook → Global Phonebook LDAP Settings**. "
-                   "The DP720 handsets search through the base. Needs base firmware 1.0.2.16 or later.")
-        settings_table(dp750)
-        st.caption("Easy to miss on the DP750: **User Name and Password must be filled in** (these PBXs don't allow anonymous "
-                   "LDAP), and the **Server Address is just the IP** – no ldap:// in front, no port on the end. "
-                   "After saving, reboot the base, then on a handset: Menu → Phonebook → LDAP → search.")
-        with st.expander("Copy all as text"):
-            st.code(as_text(dp750), language="text")
-    if admin:
-        render_html('<div class="pe-note">The <b>Base</b> keeps customers apart – each phone only searches its own '
-                    '<code>ou=…</code>. Never give a customer\'s phone <code>dc=pbx,dc=com</code> or <code>ou=pbx</code> '
-                    '(that shows every tenant). The LDAP password is the PBX\'s master LDAP login – it is never shown in '
-                    'the customer portal. Phones on the PBX\'s own LAN can use its LAN address instead.</div>')
-    else:
-        render_html(f'<div class="pe-note">Searching on the phone: Directory → <b>{esc(label)}</b> → type part of a name, '
-                    'company or number. Incoming calls from numbers in your phone book show the contact\'s name.</div>')
+    def move_users_to_department(self, user_ids: list[int], dept_id: int):
+        if user_ids:
+            self.call("updateUsersDepartment", user_id=",".join(str(u) for u in user_ids),
+                      department_id=str(dept_id), department_type="0")
+
+    def list_external(self, dept_id: int | None = None) -> list[dict]:
+        out, page = [], 1
+        while True:
+            r = self.call("listExternalContact", page=str(page), item_num="200", sord="asc", sidx="phone_number")
+            rows = r.get("external_contact_users") or []
+            out.extend(rows)
+            if page >= int(r.get("total_page") or 1) or not rows:
+                break
+            page += 1
+        if dept_id is not None:
+            out = [x for x in out if int(x.get("department_id") or 0) == int(dept_id)]
+        return out
+
+    @staticmethod
+    def _ext_payload(dept_id, w: dict) -> dict:
+        return {"phone_number": w.get("phone_number", ""), "first_name": w.get("first_name", ""), "last_name": w.get("last_name", ""),
+                "email": w.get("email", ""), "family_number": w.get("family_number", ""), "fax": w.get("fax", ""),
+                "comment": w.get("comment", ""), "policy_id": "0", "department_id": str(dept_id), "department_type": "0"}
+
+    def add_external(self, dept_id: int, w: dict):
+        self.call("addExternalContact", user_name=w.get("phone_number", ""), **self._ext_payload(dept_id, w))
+
+    def update_external(self, user_id: int, dept_id: int, w: dict):
+        self.call("updateExternalContact", user_id=str(user_id), **self._ext_payload(dept_id, w))
+
+    def delete_external(self, user_ids: list[int]):
+        for i in range(0, len(user_ids), 50):
+            chunk = user_ids[i:i + 50]
+            if chunk:
+                self.call("deleteExternalContact", user_id=",".join(str(u) for u in chunk))
+
+    @staticmethod
+    def _guard(dn: str):
+        if dn in PROTECTED_DNS or not dn.endswith("," + BASE_DN) or not dn.startswith("ou="):
+            raise UCMError(f"Refusing to edit protected or invalid phonebook {dn}")
 
 
-def _bump_status():
-    st.session_state["status_gen"] = st.session_state.get("status_gen", 0) + 1
+class MockUCM:
+    """In-memory stand-in for demos and testing (set ucm.mock = true in Secrets)."""
 
+    def __init__(self, *a, **k):
+        self.books: dict[str, dict[str, dict]] = {f"ou=pbx,{BASE_DN}": {}}
+        self.endpoint = Endpoint("mock", "memory://ucm")
+        self.last_probe = ["✔ MOCK in-memory PBX (no real system connected)"]
+        self.applied = 0
+        self.lock = threading.RLock()
+        self.depts = {1: {"id": 1, "name": "Enterprise Root Directory", "father_id": 0, "policy_id": 1, "users": 0}}
+        self.ext_users = [{"user_id": 100 + i, "extension": str(2000 + i), "department_id": 1, "name": f"User {2000 + i}"} for i in range(6)]
+        self.external: dict[int, dict] = {}
+        self._next = 500
 
-def _once(key, render):
-    """Show something (e.g. a new password) until the admin clicks Done."""
-    info = st.session_state.get(key)
-    if info:
-        render(info)
-        if st.button("Done – I've copied this", key=f"done::{key}"):
-            st.session_state.pop(key, None)
-            st.rerun()
+    def login(self, force=False):
+        return self.endpoint
 
+    def list_phonebooks(self):
+        return [{"dn": dn, "prefix": dn.split(",")[0][3:], "count": len(c)} for dn, c in self.books.items()]
 
-def _login_card(info):
-    st.success(info["title"])
-    st.markdown("**Send these to the customer** (the password is only shown now):" if info.get("customer", True)
-                else "**Give these to your colleague** (the password is only shown now):")
-    st.code(f"{info.get('brand_name', 'Phone Book Manager')} phone book: {info.get('link') or app_url()}\n"
-            f"Username: {info['login']}\nPassword: {info['pw']}", language="text")
-    if info.get("snippet"):
-        st.markdown("**Add this to Secrets** (no data store set up yet), then save:")
-        st.code(info["snippet"], language="toml")
+    def phonebook_dns(self):
+        return list(self.books)
 
+    def phonebook_counts(self):
+        return {dn: len(c) for dn, c in self.books.items()}
 
-HOW_TO = """
-#### Add a new phone system (PBX)
-1. **Check you can sign in** to the PBX web page, e.g. `https://185.195.118.51`, and note the **username and password** you used. That web login is all the app needs – **no API user is required**.
-2. On the PBX go to **System Settings → LDAP Server → LDAP Server Configurations** and confirm **Enable LDAP Server** is ticked. You'll need the **Root Password** from this page – if nobody knows it, ask before changing it: other customers' phones on that PBX may already use it.
-3. Here in the app open **Phone systems → Add a phone system**, fill in the name, WAN IP, web login and LDAP root password and press **Test & save**. It only saves if the login works.
-4. If it fails with *wrong username or password*, stop and check the details – repeated failures can lock the PBX login.
+    def ensure_phonebook(self, prefix):
+        dn = dn_for(prefix)
+        if dn.lower() in {d.lower() for d in self.books}:
+            return False
+        self.books[dn] = {}
+        return True
 
-#### Add a customer
-1. **Add customer** → pick their phone system → type the company name.
-2. If the customer already has a phone book on that PBX (shown under *Customers*), type that name as the login so their contacts are kept.
-3. Press **Create** – they're live straight away. Copy the login details and email them to the customer.
+    def list_contacts(self, dn):
+        return [dict(c) for c in sorted(self.books.get(dn, {}).values(), key=lambda c: c["accountnumber"])]
 
-#### Set up the customer's phones
-1. **Phone settings** → pick the customer → Yealink or Grandstream tab.
-2. Copy each value into the phone's web page (Yealink: *Directory → LDAP*; Grandstream: *Phonebook → LDAP*). Turn on **Show LDAP password** to see the password.
-3. Yealink only: *Directory → Settings* → move LDAP into the enabled list and into *Search Source List in Dialing*.
-4. Test: search for a name on the phone, then ring the phone from a number in the phone book – the name should show.
+    def add_contact(self, dn, contact):
+        UCMClient._guard(dn)
+        if contact["accountnumber"] in self.books.setdefault(dn, {}):
+            raise UCMError("addContact: status -25 (Item already exists)", -25)
+        self.books[dn][contact["accountnumber"]] = {f: contact.get(f, "") or "" for f in FIELDS}
+        time.sleep(0.02)
 
-#### Wave app contacts (shared PBXs)
-Wave shows contacts **by department**, so each customer must have their own department with Contact Privileges
-"Department & Sub-Department Contacts".
-1. **Customers** → pick the customer → **Wave contacts** → choose their department (or create one) → **Preview** → **Link & sync now**.
-   Anything already in their department is added to their phone book first – nothing is lost.
-2. Under *Extensions in …* move their extensions into the department if they aren't already.
-3. From then on every publish updates Wave as well.
-4. On each shared PBX untick **System Settings → LDAP Server → LDAP Phonebook → LDAP Settings → Display LDAP Contacts on Wave**
-   (otherwise Wave also shows every customer's LDAP phone book). Then Apply Changes.
+    def delete_contact(self, dn, accountnumber):
+        UCMClient._guard(dn)
+        self.books.get(dn, {}).pop(accountnumber, None)
 
-#### When a customer forgets their password
-**Customers** → pick them → **Reset password** → send them the new one.
+    def refresh_phonebook(self, dn):
+        pass
 
-#### Golden rules
-- Each customer's phones must use **their own** Base (`ou=theirname,dc=pbx,dc=com`) – never `dc=pbx,dc=com` or `ou=pbx`, which show every tenant.
-- The LDAP password is the PBX's master LDAP login – only switch on *Show LDAP password to customers* for a PBX that has a single customer.
-"""
+    def apply_changes(self):
+        self.applied += 1
 
+    # Wave (mock)
+    def list_departments(self):
+        for d in self.depts.values():
+            d["users"] = sum(1 for x in self.ext_users if x["department_id"] == d["id"])
+        return [dict(d) for d in self.depts.values()]
 
-def admin_view():
-    hero_slot = st.empty()
-    ts, ps = tenants(), pbxs()
-    stor = get_store()
-    data, store_err = store_data()
-    owner = bool(st.session_state.get("owner"))
-    who = st.session_state.get("who", "admin")
-    status = {pid: pbx_status(pid) for pid in ps}
-    any_online = any(v[0] for v in status.values())
+    def add_department(self, name, policy_id=3, father_id=1):
+        i = max(self.depts) + 1
+        self.depts[i] = {"id": i, "name": name.strip(), "father_id": father_id, "policy_id": policy_id, "users": 0}
+        return i
 
-    with st.sidebar:
-        sidebar_brand()
-        rows = "".join(f'<div class="pe-status" title="{esc(status[pid][2])}">{esc(ps[pid].get("name", pid))}<b><span class="d{"" if status[pid][0] else " off"}"></span>'
-                       f'{"Online" if status[pid][0] else ("Paused" if "Paused" in status[pid][2] else "Offline")}</b></div>' for pid in ps) or '<div class="pe-status">Phone systems<b>none yet</b></div>'
-        store_row = (f'<div class="pe-status">Data store<b><span class="d{" off" if store_err else ""}"></span>{"Error" if store_err else "Connected"}</b></div>'
-                     if stor else '<div class="pe-status">Data store<b><span class="d off"></span>Not set up</b></div>')
-        render_html(rows + store_row + f'<div class="pe-status">Signed in as<b>{esc(who)}</b></div>')
-        st.write("")
-        n_contacts = sum(status.get(tenant_pbx(s), (0, {}, ""))[1].get(dn_for(t.get("phonebook", s)), 0) for s, t in ts.items())
-        tiles = "".join(f'<div class="pe-kpi"><div class="l">{label}</div><div class="v">{val}</div></div>' for label, val in (
-            ("Customers", len(ts)), ("Phone systems", len(ps)), ("Contacts", n_contacts)))
-        render_html(f'<div style="display:grid;gap:10px">{tiles}</div>')
-        st.write("")
-        if st.button("↻ Refresh", **FULL_WIDTH):
-            _bump_status()
-            _load_store.clear()
-            st.rerun()
-        if st.button("Log out", **FULL_WIDTH):
-            st.session_state.clear()
-            st.rerun()
+    def list_extension_users(self):
+        return [dict(x) for x in self.ext_users]
 
-    if store_err:
-        st.error(f"Data store problem: {store_err}")
-    elif not stor:
-        st.warning("No data store yet, so new phone systems and customers have to be pasted into Secrets. "
-                   "See **How to → One-time setup** to switch it on.")
+    def move_users_to_department(self, user_ids, dept_id):
+        for x in self.ext_users:
+            if x["user_id"] in user_ids:
+                x["department_id"] = dept_id
 
-    for pid in ps:
-        if status[pid][0]:
-            rx = root_extensions(pid)
-            if rx:
-                st.warning(f"**{ps[pid].get('name', pid)}:** {len(rx)} extension(s) sit in the top-level department, so on Wave they can "
-                           f"see **every customer** on this PBX: "
-                           + ", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(rx, key=lambda x: x["extension"])[:15])
-                           + (" …" if len(rx) > 15 else "")
-                           + ". Move each into its customer's department (Customers → Wave contacts → Extensions…, or on the PBX: "
-                             "Contacts → Contact Management → Change Department), then press ↻ Refresh.")
+    def list_external(self, dept_id=None):
+        rows = [dict(v) for v in self.external.values()]
+        return [r for r in rows if dept_id is None or r["department_id"] == dept_id]
 
-    names = ["Customers", "Add customer", "Phone settings", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
-    tabs = dict(zip(names, st.tabs(names)))
+    def add_external(self, dept_id, w):
+        self._next += 1
+        self.external[self._next] = {**w, "user_id": self._next, "department_id": dept_id}
 
-    # ---------------------------------------------------- customers
-    with tabs["Customers"]:
-        with st.container(key="card-tenants"):
-            section_header("01", "Customers", "Everyone who can log in and manage a phone book")
-            if not ts:
-                empty_state(ICON_USERS, "No customers yet", [
-                    "Add your phone systems on the Phone systems tab",
-                    "Open Add customer, pick their phone system and enter the company name",
-                    "Send the customer the login details it gives you",
-                ])
-            else:
-                rows = []
-                for slug, t in ts.items():
-                    pid = tenant_pbx(slug)
-                    dn = dn_for(t.get("phonebook", slug))
-                    online, counts, _ = status.get(pid, (False, {}, ""))
-                    rows.append({"Customer": t.get("name", slug), "Login": slug, "Brand": brand_of(slug)["name"],
-                                 "Phone system": ps.get(pid, {}).get("name", pid or "—"), "Phone book": dn,
-                                 "On PBX": ("✅" if dn in counts else "❌ missing") if online else "? offline",
-                                 "Contacts": counts.get(dn, 0), "Wave": t.get("wave_dept_name") or "—",
-                                 "Status": "Disabled" if t.get("disabled") else "Active",
-                                 "Saved in": "App" if t["_src"] == "store" else "Secrets"})
-                show_df(pd.DataFrame(rows))
-                a, b = columns([2, 1])
-                with a:
-                    pick = st.selectbox("Choose a customer", list(ts), format_func=lambda s: f"{ts[s].get('name', s)} ({s})", key="cust_pick")
-                with b:
-                    if st.button("Open their phone book", type="primary", **FULL_WIDTH):
-                        st.session_state["admin_as"] = pick
-                        st.rerun()
-                t = ts[pick]
-                if t["_src"] == "store":
-                    c1, c2, c3 = st.columns(3)
-                    with c1:
-                        if st.button("Reset password", **FULL_WIDTH):
-                            pw = generate_password()
-                            save(lambda d: d["tenants"][pick].update(password_hash=hash_password(pw)), f"Reset password for {pick}")
-                            bb = brand_of(pick)
-                            st.session_state["once_login"] = {"title": f"New password for {t.get('name', pick)}", "login": pick, "pw": pw,
-                                                              "brand_name": bb["name"], "link": login_link(bb["key"])}
-                            st.rerun()
-                    with c2:
-                        dis = bool(t.get("disabled"))
-                        if st.button("Enable login" if dis else "Disable login", **FULL_WIDTH):
-                            save(lambda d: d["tenants"][pick].update(disabled=not dis), f"{'Enable' if dis else 'Disable'} {pick}")
-                            st.rerun()
-                    with c3:
-                        sure = st.checkbox("Confirm remove", key=f"rm::{pick}")
-                        if st.button("Remove login", disabled=not sure, **FULL_WIDTH):
-                            save(lambda d: d["tenants"].pop(pick, None), f"Remove customer {pick}")
-                            st.rerun()
-                    st.caption("Removing a login never deletes their phone book on the PBX.")
-                    bs = brands()
-                    cb1, cb2 = columns([2, 1])
-                    with cb1:
-                        cur = brand_of(pick)["key"]
-                        nb = st.selectbox("Brand this customer sees", list(bs), index=list(bs).index(cur),
-                                          format_func=lambda k: bs[k]["name"], key=f"brand::{pick}")
-                    with cb2:
-                        if st.button("Change brand", disabled=nb == cur, **FULL_WIDTH):
-                            save(lambda d: d["tenants"][pick].update(brand=nb), f"Brand {pick} as {nb}")
-                            st.rerun()
-                    st.caption(f"Their login link: {login_link(brand_of(pick)['key'])}")
-                    wave_panel(pick, t)
-                else:
-                    st.caption("This customer is set in Secrets, so it's read-only here – use *Phone systems → Move everything from Secrets* to manage it in the app.")
-                _once("once_login", _login_card)
-            for pid in ps:
-                mine = {dn_for(t.get("phonebook", s)).lower() for s, t in ts.items() if tenant_pbx(s) == pid}
-                orphans = [d for d in status[pid][1] if d not in PROTECTED_DNS and d.lower() not in mine]
-                if orphans:
-                    st.caption(f"{ps[pid].get('name', pid)}: phone books with no customer login yet – "
-                               + ", ".join(f"{d.split(',')[0][3:]} ({status[pid][1][d]})" for d in orphans)
-                               + ". Use Add customer with that name to give them a login.")
+    def update_external(self, user_id, dept_id, w):
+        self.external[user_id] = {**w, "user_id": user_id, "department_id": dept_id}
 
-        with st.container(key="card-brands"):
-            section_header("B", "Brands", "The name and support contacts each customer sees")
-            bs = brands()
-            bdf = pd.DataFrame([{"Key": k, "Name": v.get("name", ""), "Support email": v.get("email", ""),
-                                 "Support phone": v.get("phone", "")} for k, v in bs.items()])
-            if stor:
-                edited_b = st.data_editor(bdf, hide_index=True, disabled=["Key"], key="brand_editor", **FULL_WIDTH)
-                st.caption("Edit names / contacts here. New brands: ask for the key to be added (it's part of the login link).")
-                if st.button("Save brands"):
-                    newb = {r["Key"]: {"name": r["Name"], "email": r["Support email"], "phone": r["Support phone"]}
-                            for _, r in edited_b.iterrows() if r["Key"]}
-                    save(lambda d: d.__setitem__("brands", newb), "Update brands")
-                    st.rerun()
-            else:
-                show_df(bdf)
-
-    # ---------------------------------------------------- add customer
-    with tabs["Add customer"]:
-        with st.container(key="card-new"):
-            section_header("02", "Add a customer", "Creates (or links) their phone book on the PBX and gives them a login")
-            if not ps:
-                st.info("Add a phone system first on the Phone systems tab.")
-            else:
-                bs = brands()
-                b1, b2 = st.columns(2)
-                with b1:
-                    pid = st.selectbox("Phone system", list(ps), format_func=pbx_label, key="new_pbx")
-                with b2:
-                    new_brand = st.selectbox("Brand", list(bs), format_func=lambda k: bs[k]["name"], key="new_brand",
-                                             help="What the customer sees: name, support email and phone")
-                name = st.text_input("Company name", placeholder="e.g. Acme Plumbing Ltd")
-                w1, w2 = st.columns([1, 1])
-                with w1:
-                    mk_wave = st.toggle("Set up Wave contacts (department)", value=bool(stor), disabled=not stor,
-                                        help="Creates (or reuses) a department for them on the PBX so their Wave app only shows their own contacts")
-                with w2:
-                    ext_text = st.text_input("Their extensions (optional)", placeholder="e.g. 2000-2005, 2010", disabled=not mk_wave,
-                                             help="Moved into their department so their Wave users see their contacts") if stor else ""
-                c1, c2 = st.columns(2)
-                with c1:
-                    login = st.text_input("Login / phone book name", value=slugify(name) if name else "",
-                                          help="Lowercase letters and numbers only. Also the phone book: ou=<this>,dc=pbx,dc=com. "
-                                               "Use an existing phone book's name (e.g. caleral) to link it.").strip().lower()
-                with c2:
-                    st.text_input("Phone book DN", value=dn_for(login) if login else "", disabled=True)
-                valid = bool(re.fullmatch(r"[a-z0-9]{2,24}", login or "")) and login not in ("admin", "pbx") and login not in staff()
-                if login and not valid:
-                    st.warning("Use 2–24 lowercase letters/numbers (not 'admin', 'pbx' or a staff username).")
-                match = next((d for d in status[pid][1] if login and d.lower() == dn_for(login).lower()), None)
-                book = match.split(",")[0][3:] if match else login
-                if match:
-                    st.info(f"That phone book already exists on this PBX as {match} ({status[pid][1][match]} contacts) – it'll be linked, nothing is deleted.")
-                if login in ts:
-                    st.warning("That login already exists – choose another name, or use Customers → Reset password.")
-                if st.button("Create customer", type="primary",
-                             disabled=not (name and valid) or not status[pid][0] or login in ts):
-                    try:
-                        created = get_client(pid).ensure_phonebook(book)
-                        pw = generate_password()
-                        rec = {"name": name.strip(), "pbx": pid, "brand": new_brand, "phonebook": book, "password_hash": hash_password(pw),
-                               "created": time.strftime("%Y-%m-%d"), "created_by": who}
-                        info = {"title": ("Phone book created on the PBX" if created else "Existing phone book linked")
-                                + f" – {name} is ready.", "login": login, "pw": pw,
-                                "brand_name": bs[new_brand]["name"], "link": login_link(new_brand)}
-                        if stor and mk_wave:
-                            cl = get_client(pid)
-                            want_name = wv.dept_name_for(name)
-                            existing = next((d for d in cl.list_departments() if d["id"] != 1
-                                             and re.sub(r"[^a-z0-9]", "", d["name"].lower()) == re.sub(r"[^a-z0-9]", "", want_name.lower())), None)
-                            dept_id = existing["id"] if existing else cl.add_department(want_name)
-                            rec.update(wave_dept_id=dept_id, wave_dept_name=existing["name"] if existing else want_name)
-                            # merge anything already in that department into the phone book, then mirror
-                            pv = wv.merge_preview(cl.list_contacts(dn_for(book)), cl.list_external(dept_id))
-                            for c in pv["to_book"]:
-                                try:
-                                    cl.add_contact(dn_for(book), c)
-                                except Exception:
-                                    pass
-                            wv.sync(cl, dept_id, cl.list_contacts(dn_for(book)))
-                            wanted = wv.parse_extensions(ext_text or "")
-                            if wanted:
-                                cl.move_users_to_department([u["user_id"] for u in cl.list_extension_users() if u["extension"] in wanted], dept_id)
-                            _apply_if(pid, cl)
-                            info["title"] += f" Wave department: {rec['wave_dept_name']}" + (" (existing)" if existing else " (new)") + "."
-                        if stor:
-                            save(lambda d: d["tenants"].update({login: rec}), f"Add customer {login}")
-                        else:
-                            info["snippet"] = (f'[tenants.{login}]\nname = {toml_str(rec["name"])}\npbx = "{pid}"\nbrand = "{new_brand}"\n'
-                                               f'phonebook = "{book}"\npassword_hash = "{rec["password_hash"]}"')
-                        st.session_state["once_new"] = info
-                        _bump_status()
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Couldn't create the customer: {e}")
-                _once("once_new", _login_card)
-
-    # ---------------------------------------------------- phone settings
-    with tabs["Phone settings"]:
-        with st.container(key="card-phones"):
-            section_header("03", "Phone settings", "What to put in each customer's phones so they only see their own book")
-            if not ts:
-                st.caption("Add a customer first.")
-            else:
-                pick = st.selectbox("Customer", list(ts), format_func=lambda s: f"{ts[s].get('name', s)} ({s})", key="ps_pick")
-                phone_setup_panel(pick, admin=True, key="admin_ps")
-
-    # ---------------------------------------------------- phone systems
-    with tabs["Phone systems"]:
-        with st.container(key="card-pbx"):
-            section_header("04", "Phone systems", "The PBXs this app manages phone books on")
-            if not ps:
-                empty_state(ICON_BOOK, "No phone systems yet", ["Fill in Add a phone system below", "Press Test & save", "Then add customers"])
-            for pid, p in ps.items():
-                online, counts, err = status[pid]
-                n_cust = sum(1 for s in ts if tenant_pbx(s) == pid)
-                with st.expander(f"{'🟢' if online else '🔴'}  {p.get('name', pid)} — {urlparse(_url(p)).hostname}"
-                                 f" · {n_cust} customer{'s' if n_cust != 1 else ''}{' · demo' if p.get('mock') else ''}", expanded=not online):
-                    client = get_client(pid)
-                    ep = getattr(client, "endpoint", None)
-                    st.caption((f"Endpoint: {ep.mode.upper()} {ep.url}" if ep else "Not connected yet.")
-                               + f" · Auto-apply {'on' if auto_apply(pid) else 'off'}"
-                               + f" · Saved in {'the app' if p['_src'] == 'store' else 'Secrets'} · App version {VERSION}")
-                    if err:
-                        st.error(err)
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        if st.button("Test connection", type="primary", key=f"test::{pid}", disabled=client is None, **FULL_WIDTH):
-                            try:
-                                if hasattr(client, "auth"):
-                                    client.cookie = None
-                                try:
-                                    client.login(force=True)
-                                except TypeError:
-                                    _make_client.clear()
-                                    client = get_client(pid)
-                                    client.login(force=True)
-                                st.success(f"Logged in and found {len(client.phonebook_dns())} phone book(s).")
-                                _bump_status()
-                            except Exception as e:
-                                st.error(str(e))
-                            for line in getattr(client, "last_probe", []):
-                                st.caption(line)
-                    with c2:
-                        if st.button("Apply changes on this PBX", key=f"apply::{pid}", disabled=not online, **FULL_WIDTH):
-                            try:
-                                client.apply_changes()
-                                st.success("Apply Changes sent.")
-                            except Exception as e:
-                                st.error(str(e))
-                    if counts:
-                        who_has = {dn_for(t.get("phonebook", s)).lower(): t.get("name", s) for s, t in ts.items() if tenant_pbx(s) == pid}
-                        show_df(pd.DataFrame([{"Phone book": d, "Contacts": n,
-                                               "Customer": "Extensions (built-in, never edited)" if d in PROTECTED_DNS else who_has.get(d.lower(), "— no login yet")}
-                                              for d, n in counts.items()]))
-                    if p["_src"] == "store":
-                        st.markdown("**Settings**")
-                        with st.form(f"edit::{pid}"):
-                            e1, e2 = st.columns(2)
-                            with e1:
-                                new_web = st.text_input("New web login password", type="password", help="Leave blank to keep the current one")
-                                new_aa = st.toggle("Apply changes automatically after customers publish", value=bool(p.get("auto_apply", True)))
-                            with e2:
-                                new_bind = st.text_input("New LDAP root password", type="password", help="Leave blank to keep the current one")
-                                new_show = st.toggle("Show LDAP password to customers", value=bool(p.get("show_ldap_password", False)),
-                                                     help="Only for a PBX with a single customer – this password can read and change every phone book on the PBX.")
-                            if new_show:
-                                st.warning("Customers on this PBX will see the master LDAP password. Only leave this on if it has one customer.")
-                            if st.form_submit_button("Save settings"):
-                                def _edit(d, pid=pid):
-                                    rec = d["pbx"][pid]
-                                    rec.update(auto_apply=new_aa, show_ldap_password=new_show)
-                                    if new_web:
-                                        rec["password"] = new_web
-                                    if new_bind:
-                                        rec["bind_password"] = new_bind
-                                save(_edit, f"Update phone system {pid}")
-                                _make_client.clear()
-                                st.rerun()
-                        if n_cust == 0:
-                            sure = st.checkbox("Confirm remove this phone system", key=f"rmpbx::{pid}")
-                            if st.button("Remove phone system", disabled=not sure, key=f"rmpbxb::{pid}"):
-                                save(lambda d, pid=pid: d["pbx"].pop(pid, None), f"Remove phone system {pid}")
-                                st.rerun()
-                        else:
-                            st.caption("Move or remove its customers before this phone system can be removed.")
-                    else:
-                        st.caption("Set in Secrets – read-only here. Use *Move everything from Secrets* below to manage it in the app.")
-
-        with st.container(key="card-addpbx"):
-            section_header("05", "Add a phone system", "Tests the login first, then saves it" if stor else "Generates the block to paste into Secrets")
-            if st.session_state.get("pbx_saved"):
-                msg, had_bind = st.session_state.pop("pbx_saved")
-                st.success(msg)
-                if not had_bind:
-                    st.info("No LDAP root password saved – add it later under this phone system's Settings so it can show on Phone settings.")
-            with st.form("addpbx"):
-                c1, c2 = st.columns(2)
-                with c1:
-                    p_name = st.text_input("Name", placeholder="e.g. Hosted PBX 51")
-                    p_ip = st.text_input("WAN IP or hostname", placeholder="e.g. 185.195.118.51")
-                    p_user = st.text_input("PBX web login username", value="SYCOMMS")
-                    p_pw = st.text_input("PBX web login password", type="password") if stor else ""
-                with c2:
-                    p_id = st.text_input("Short ID (optional)", placeholder="made from the name if blank")
-                    p_ldap = st.text_input("Address phones use for LDAP (optional)", placeholder="blank = the WAN IP")
-                    p_bind = st.text_input("LDAP root password", type="password",
-                                           help="From the PBX: System Settings → LDAP Server → Root Password") if stor else ""
-                    p_aa = st.toggle("Apply changes automatically after customers publish", value=True)
-                go = st.form_submit_button("Test & save" if stor else "Generate Secrets block")
-            if go:
-                scheme = "http" if (p_ip or "").strip().lower().startswith("http://") else "https"
-                host = re.sub(r"^https?://", "", (p_ip or "").strip()).split("/")[0]
-                pid = (p_id or slugify(p_name or "")).strip().lower()
-                if not (p_name and host and p_user and re.fullmatch(r"[a-z0-9]{2,24}", pid)):
-                    st.error("Please fill in the name, WAN IP and username (ID: letters/numbers only).")
-                elif pid in ps:
-                    st.error(f"There's already a phone system with the ID '{pid}' – choose another.")
-                elif stor and not p_pw:
-                    st.error("Please enter the PBX web login password.")
-                else:
-                    rec = {"name": p_name.strip(), "url": f"{scheme}://{host}", "endpoint": f"{scheme}://{host}/ucm/cgi", "mode": "cgi",
-                           "username": p_user.strip(), "ldap_server": (p_ldap or host.split(":")[0]).strip(), "ldap_port": 389,
-                           "auto_apply": p_aa, "verify_tls": False, "show_ldap_password": False,
-                           "added": time.strftime("%Y-%m-%d"), "added_by": who}
-                    if stor:
-                        # no fixed endpoint: tries /ucm/cgi (GCC) then /cgi (stand-alone UCM, e.g. port 8089)
-                        test = UCMClient(base_url=rec["url"], username=rec["username"], password=p_pw,
-                                         endpoint=None, mode="cgi", verify_tls=False)
-                        try:
-                            test.login(force=True)
-                            rec["endpoint"] = test.endpoint.url
-                            books = test.phonebook_counts()
-                            rec.update(password=p_pw, bind_password=p_bind)
-                            save(lambda d: d["pbx"].update({pid: rec}), f"Add phone system {pid} ({host})")
-                            _bump_status()
-                            st.session_state["pbx_saved"] = (f"Connected to {p_name} and saved. Found {len(books)} phone book(s): "
-                                                             + ", ".join(d.split(',')[0][3:] for d in books), bool(p_bind))
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Not saved – couldn't log in: {e}")
-                            st.caption("Check the username and password by signing in to the PBX web page. "
-                                       "Don't keep retrying: repeated failures can lock the PBX login.")
-                    else:
-                        st.code("\n".join([
-                            f"[pbx.{pid}]", f"name = {toml_str(rec['name'])}", f'url = "{rec["url"]}"', f'endpoint = "{rec["endpoint"]}"',
-                            'mode = "cgi"', f"username = {toml_str(rec['username'])}", 'password = "PBX-WEB-LOGIN-PASSWORD"',
-                            f'ldap_server = "{rec["ldap_server"]}"', "ldap_port = 389", 'bind_password = "LDAP-ROOT-PASSWORD"',
-                            f"auto_apply = {'true' if p_aa else 'false'}", "verify_tls = false",
-                        ]), language="toml")
-                        st.caption("Paste at the end of Secrets, swap in the two passwords and save.")
-
-        sec_p = {k: v for k, v in ps.items() if v["_src"] == "secrets"}
-        sec_t = {k: v for k, v in ts.items() if v["_src"] == "secrets"}
-        if stor and owner and not store_err and (sec_p or sec_t):
-            with st.container(key="card-import"):
-                section_header("06", "Move everything from Secrets", "Copies phone systems and customers into the data store")
-                st.caption(f"Found in Secrets: {len(sec_p)} phone system(s), {len(sec_t)} customer(s). After copying, you can delete "
-                           "their [pbx.…] and [tenants.…] blocks from Secrets – the app will keep working.")
-                if st.button("Copy into the data store", type="primary"):
-                    def _imp(d):
-                        for k, v in sec_p.items():
-                            if k not in d["pbx"]:
-                                d["pbx"][k] = {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
-                        for k, v in sec_t.items():
-                            if k not in d["tenants"]:
-                                d["tenants"][k] = {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
-                    save(_imp, f"Import {len(sec_p)} phone systems and {len(sec_t)} customers from Secrets")
-                    st.success("Copied. You can now remove those blocks from Secrets.")
-                    st.rerun()
-
-    # ---------------------------------------------------- staff (owner only)
-    if "Staff" in tabs:
-        with tabs["Staff"]:
-            with st.container(key="card-staff"):
-                section_header("07", "Staff logins", "Admin logins for your team – every change records who made it")
-                if not stor:
-                    st.info("Staff logins need the data store – see How to → One-time setup.")
-                else:
-                    sm = staff()
-                    if sm:
-                        show_df(pd.DataFrame([{"Name": v.get("name", k), "Username": k,
-                                               "Status": "Disabled" if v.get("disabled") else "Active",
-                                               "Added": v.get("added", "")} for k, v in sm.items()]))
-                        a, b, c = st.columns([2, 1, 1])
-                        with a:
-                            sp = st.selectbox("Staff member", list(sm), key="staff_pick")
-                        with b:
-                            if st.button("Reset password", key="staff_reset", **FULL_WIDTH):
-                                pw = generate_password()
-                                save(lambda d: d["staff"][sp].update(password_hash=hash_password(pw)), f"Reset staff password {sp}")
-                                st.session_state["once_staff"] = {"title": f"New password for {sp}", "login": sp, "pw": pw, "customer": False}
-                                st.rerun()
-                        with c:
-                            dis = bool(sm[sp].get("disabled"))
-                            if st.button("Enable" if dis else "Disable", key="staff_dis", **FULL_WIDTH):
-                                save(lambda d: d["staff"][sp].update(disabled=not dis), f"{'Enable' if dis else 'Disable'} staff {sp}")
-                                st.rerun()
-                    with st.form("addstaff"):
-                        c1, c2 = st.columns(2)
-                        with c1:
-                            s_name = st.text_input("Name", placeholder="e.g. Kelly")
-                        with c2:
-                            s_user = st.text_input("Username", placeholder="e.g. kelly")
-                        add = st.form_submit_button("Add staff login")
-                    if add:
-                        u = (s_user or "").strip().lower()
-                        if not (s_name and re.fullmatch(r"[a-z0-9._-]{2,24}", u)) or u == "admin" or u in ts or u in sm:
-                            st.error("Enter a name and a new username (letters/numbers, not 'admin' or a customer login).")
-                        else:
-                            pw = generate_password()
-                            save(lambda d: d["staff"].update({u: {"name": s_name.strip(), "password_hash": hash_password(pw),
-                                                                   "added": time.strftime("%Y-%m-%d")}}), f"Add staff {u}")
-                            st.session_state["once_staff"] = {"title": f"Login for {s_name}", "login": u, "pw": pw, "customer": False}
-                            st.rerun()
-                    _once("once_staff", _login_card)
-                    st.caption("Staff can do everything except manage staff logins. The owner login (admin) stays in Secrets.")
-
-    # ---------------------------------------------------- how to
-    with tabs["How to"]:
-        with st.container(key="card-howto"):
-            section_header("08", "How to", "Step-by-step guides for the team")
-            st.markdown(HOW_TO)
-        with st.container(key="card-setup-store"):
-            section_header("09", "One-time setup: data store", "So nobody has to edit Streamlit Secrets again")
-            if stor and not store_err:
-                st.success(f"Connected: {stor.label}")
-            else:
-                st.markdown("""
-1. In GitHub create a new **private** repository, e.g. `phonebook-data` (tick *Add a README* so it isn't empty).
-2. GitHub → your picture → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
-   - *Repository access*: **Only select repositories** → `phonebook-data`.
-   - *Permissions → Repository permissions*: **Contents → Read and write**. Nothing else.
-   - Set an expiry you're happy with (put a reminder in your diary to renew it).
-3. Press the button below to make an encryption key.
-4. Add this to Streamlit Secrets once, then save and reboot the app:
-""")
-                if st.button("Make an encryption key"):
-                    st.session_state["newkey"] = new_key()
-                k = st.session_state.get("newkey", "PRESS-THE-BUTTON-ABOVE")
-                st.code(f'[store]\ngithub_token = "github_pat_..."\nrepo = "sammyatt2010-hub/phonebook-data"\nkey = "{k}"', language="toml")
-                st.caption("Keep a copy of the key somewhere safe (e.g. your password manager). If it's lost, saved PBX passwords "
-                           "can't be read and would need entering again.")
-                if store_err:
-                    st.error(store_err)
-
-    hero(hero_slot, f"{BRAND} · admin" + (" · demo mode" if any(is_mock(p) for p in ps) else ""), "Customer", "phone books",
-         "Set up customers, hand out logins and get the right LDAP settings for their phones.", None, any_online or not ps)
-
-
-# ============================================================ router
-role = st.session_state.get("role")
-if not role:
-    if not cfg("app", "admin_password") and not tenants():
-        st.error("This app isn't set up yet: add an [app] admin_password in Secrets.")
-    else:
-        login_screen()
-elif role == "admin":
-    if st.session_state.get("admin_as") in tenants():
-        tenant_view(st.session_state["admin_as"], as_admin=True)
-    else:
-        admin_view()
-else:
-    tenant_view(st.session_state["tenant"])
+    def delete_external(self, user_ids):
+        for i in user_ids:
+            self.external.pop(i, None)
