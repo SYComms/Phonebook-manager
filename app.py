@@ -19,6 +19,7 @@ import streamlit as st
 
 import phonebook as pb
 from store import GitHubStore, LocalStore, StoreError, new_key
+import wave as wv
 from ucm import BASE_DN, PROTECTED_DNS, VERSION, MockUCM, UCMClient, UCMError, dn_for
 
 st.set_page_config(page_title="Phone Book Manager", page_icon="📇", layout="wide")
@@ -450,7 +451,7 @@ def load_contacts(client, dn, force=False):
     return st.session_state[key]
 
 
-def publish(client, dn, changes, apply=True) -> dict:
+def publish(client, dn, changes, apply=True, wave_dept=None) -> dict:
     ops = ([("remove", c) for c in changes["remove"]] + [("update", c) for c in changes["update"]]
            + [("add", c) for c in changes["add"]])
     errors, done = [], 0
@@ -466,15 +467,24 @@ def publish(client, dn, changes, apply=True) -> dict:
             errors.append({"Contact": c.get("calleridname"), "Number": c.get("accountnumber"), "Action": kind, "Error": str(e)[:160]})
         bar.progress(i / max(len(ops), 1), text=f"Publishing… {i}/{len(ops)}")
     client.refresh_phonebook(dn)
+    wave_res = None
+    if wave_dept:
+        bar.progress(1.0, text="Updating Wave contacts…")
+        try:
+            wave_res = wv.sync(client, int(wave_dept), client.list_contacts(dn))
+            for e in wave_res["errors"]:
+                errors.append({"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]})
+        except Exception as e:
+            errors.append({"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]})
     applied = False
-    if apply and done:
+    if apply and (done or (wave_res and (wave_res["added"] or wave_res["updated"] or wave_res["removed"]))):
         try:
             client.apply_changes()
             applied = True
         except Exception as e:
             errors.append({"Contact": "-", "Number": "-", "Action": "apply", "Error": str(e)[:160]})
     bar.empty()
-    return {"done": done, "errors": errors, "applied": applied, "at": time.strftime("%H:%M")}
+    return {"done": done, "errors": errors, "applied": applied, "at": time.strftime("%H:%M"), "wave": wave_res}
 
 
 # ============================================================ tenant view
@@ -582,7 +592,8 @@ def tenant_view(slug: str, as_admin=False):
                 st.warning(f"Published {result['done']} change(s) at {result['at']}, but {len(result['errors'])} didn't go through:")
                 show_df(pd.DataFrame(result["errors"]))
             else:
-                st.success(f"Done – {result['done']} change(s) published at {result['at']}. Your phones will see them on their next search.")
+                st.success(f"Done – {result['done']} change(s) published at {result['at']}. Your phones will see them on their next search."
+                           + (" Your Wave app contacts have been updated too." if result.get("wave") else ""))
             if result["done"] and not result["applied"]:
                 st.info("Changes are saved on the phone system and will go live after the next system update.")
         if not pending:
@@ -630,7 +641,7 @@ def tenant_view(slug: str, as_admin=False):
                     st.session_state["up_gen"] = st.session_state.get("up_gen", 0) + 1
                     st.rerun()
             if go:
-                res = publish(client, dn, changes, auto_apply(pid))
+                res = publish(client, dn, changes, auto_apply(pid), t.get("wave_dept_id"))
                 st.session_state[f"result::{slug}"] = res
                 st.session_state.pop(f"pending::{slug}", None)
                 st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
@@ -717,10 +728,157 @@ def _pbx_status(pid, key):
             return False, {}, str(e2)[:250]
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _root_extensions(pid, key):
+    """Extensions sitting in the top-level department of a SHARED PBX – their Wave users can see every customer."""
+    client = get_client(pid)
+    if client is None or not hasattr(client, "list_departments"):
+        return []
+    try:
+        depts = client.list_departments()
+        if len([d for d in depts if d["id"] != 1]) < 2:   # not shared – nothing to flag
+            return []
+        return [u for u in client.list_extension_users() if u["department_id"] == 1]
+    except Exception:
+        return []
+
+
+def root_extensions(pid):
+    p = pbxs().get(pid, {})
+    return _root_extensions(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
+                                  VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
+
+
 def pbx_status(pid):
     p = pbxs().get(pid, {})
     return _pbx_status(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
                              VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
+
+
+def _apply_if(pid, client):
+    if auto_apply(pid):
+        try:
+            client.apply_changes()
+        except Exception:
+            pass
+
+
+def wave_panel(slug: str, t: dict):
+    """Link a customer's phone book to their PBX department so Wave shows only their contacts."""
+    pid = tenant_pbx(slug)
+    client = get_client(pid)
+    dn = dn_for(t.get("phonebook", slug))
+    render_html('<div class="pe-section" style="margin-top:14px"><div class="badge">W</div><div><div class="t">Wave contacts</div>'
+                '<div class="s">Mirror this phone book into the customer\'s department so their Wave app shows only their contacts</div></div></div>')
+    if client is None:
+        st.caption("This customer's phone system isn't set up.")
+        return
+    try:
+        depts = client.list_departments()
+    except Exception as e:
+        st.error(f"Couldn't read departments from the PBX: {e}")
+        return
+    dmap = {d["id"]: d for d in depts}
+    linked = t.get("wave_dept_id")
+
+    if linked and int(linked) in dmap:
+        d = dmap[int(linked)]
+        try:
+            users = client.list_extension_users()
+            n_wave = len(client.list_external(d["id"]))
+        except Exception as e:
+            users, n_wave = [], "?"
+            st.error(str(e))
+        members = [u for u in users if u["department_id"] == d["id"]]
+        st.success(f"Linked to department **{d['name']}** · {len(members)} extension(s) · {n_wave} Wave contact(s). "
+                   "Every publish now updates their Wave contacts too.")
+        if d["policy_id"] != 3:
+            st.warning("This department's Contact Privileges aren't 'Department & Sub-Department Contacts', so its users may see "
+                       "other customers. Change it on the PBX: Contacts → Department Management → edit.")
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Sync to Wave now", key=f"wsync::{slug}", **FULL_WIDTH):
+                with st.spinner("Updating Wave contacts…"):
+                    r = wv.sync(client, d["id"], client.list_contacts(dn))
+                    _apply_if(pid, client)
+                st.success(f"Wave: {r['added']} added, {r['updated']} updated, {r['removed']} removed, {r['same']} already right.")
+                for e in r["errors"][:10]:
+                    st.caption(f"⚠ {e}")
+        with c2:
+            if st.button("Unlink (keeps Wave contacts)", key=f"wunlink::{slug}", **FULL_WIDTH):
+                save(lambda dd: [dd["tenants"][slug].pop(k, None) for k in ("wave_dept_id", "wave_dept_name")], f"Unlink Wave for {slug}")
+                st.rerun()
+        with st.expander(f"Extensions in {d['name']} ({len(members)})"):
+            if members:
+                st.caption(", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(members, key=lambda x: x["extension"])))
+            rng = st.text_input("Move extensions into this department", placeholder="e.g. 2000-2010, 2015", key=f"wext::{slug}")
+            want = wv.parse_extensions(rng)
+            found = [u for u in users if u["extension"] in want]
+            if want:
+                others = [u for u in found if u["department_id"] not in (1, d["id"])]
+                st.caption(f"{len(found)} of {len(want)} extension(s) found on this PBX."
+                           + (f" {len(others)} are currently in another customer's department: "
+                              + ", ".join(f"{u['extension']} ({dmap.get(u['department_id'], {}).get('name', '?')})" for u in others) if others else ""))
+            if st.button("Move them", key=f"wmove::{slug}", disabled=not found):
+                client.move_users_to_department([u["user_id"] for u in found], d["id"])
+                _apply_if(pid, client)
+                st.success(f"Moved {len(found)} extension(s) into {d['name']}.")
+        return
+
+    if linked:
+        st.warning("The department this customer was linked to no longer exists on the PBX – link it again below.")
+    choices = [d for d in depts if d["id"] != 1]
+    new_name = wv.dept_name_for(t.get("name", slug))
+    norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())
+    guess = next((d["id"] for d in choices if norm(d["name"]) in (norm(t.get("name", "")), norm(slug), norm(new_name))), "new")
+    opts = ["new"] + [d["id"] for d in choices]
+    pick = st.selectbox("Their department on the PBX", opts, index=opts.index(guess),
+                        format_func=lambda k: f"➕ Create a new department: {new_name}" if k == "new"
+                        else f"{dmap[k]['name']} ({dmap[k]['users']} member{'s' if dmap[k]['users'] != 1 else ''})",
+                        key=f"wpick::{slug}")
+    if st.button("Preview", key=f"wprev::{slug}"):
+        try:
+            book = client.list_contacts(dn)
+            existing = [] if pick == "new" else client.list_external(int(pick))
+            st.session_state[f"wpv::{slug}"] = {"pick": pick, "pv": wv.merge_preview(book, existing), "book": len(book)}
+        except Exception as e:
+            st.error(str(e))
+    pvs = st.session_state.get(f"wpv::{slug}")
+    if pvs and pvs["pick"] == pick:
+        pv = pvs["pv"]
+        st.info(
+            (f"New department **{new_name}** will be created (only its own members can see it). " if pick == "new" else
+             f"**{dmap[int(pick)]['name']}** has {pv['wave_before']} Wave contact(s) now. ")
+            + (f"{len(pv['to_book'])} of them aren't in the phone book yet and will be **added to it** – nothing is deleted. " if pv["to_book"] else "")
+            + (f"{len(pv['dupes'])} duplicate number(s) will be tidied up. " if pv["dupes"] else "")
+            + f"Afterwards the phone book has **{pv['book_after']}** contacts and Wave will match it exactly.")
+        if st.button("Link & sync now", type="primary", key=f"wgo::{slug}"):
+            with st.spinner("Linking…"):
+                try:
+                    dept_id = client.add_department(new_name) if pick == "new" else int(pick)
+                    errs = []
+                    for c in pv["to_book"]:
+                        try:
+                            client.add_contact(dn, c)
+                        except Exception as e:
+                            errs.append(f"{c['calleridname']} ({c['accountnumber']}): {e}")
+                    client.refresh_phonebook(dn)
+                    r = wv.sync(client, dept_id, client.list_contacts(dn))
+                    _apply_if(pid, client)
+                    dname = new_name if pick == "new" else dmap[int(pick)]["name"]
+                    save(lambda dd: dd["tenants"][slug].update(wave_dept_id=dept_id, wave_dept_name=dname), f"Link {slug} to Wave department {dname}")
+                    st.session_state.pop(f"wpv::{slug}", None)
+                    st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
+                    st.session_state["wave_done"] = (f"Linked to {dname}. Phone book +{len(pv['to_book'])}; Wave: {r['added']} added, "
+                                                     f"{r['updated']} updated, {r['removed']} tidied.", errs + r["errors"])
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Couldn't link: {e}")
+    if st.session_state.get("wave_done"):
+        msg, errs = st.session_state.pop("wave_done")
+        st.success(msg)
+        for e in errs[:10]:
+            st.caption(f"⚠ {e}")
 
 
 def phone_setup_panel(slug: str, admin: bool, key: str):
@@ -860,6 +1018,16 @@ HOW_TO = """
 3. Yealink only: *Directory → Settings* → move LDAP into the enabled list and into *Search Source List in Dialing*.
 4. Test: search for a name on the phone, then ring the phone from a number in the phone book – the name should show.
 
+#### Wave app contacts (shared PBXs)
+Wave shows contacts **by department**, so each customer must have their own department with Contact Privileges
+"Department & Sub-Department Contacts".
+1. **Customers** → pick the customer → **Wave contacts** → choose their department (or create one) → **Preview** → **Link & sync now**.
+   Anything already in their department is added to their phone book first – nothing is lost.
+2. Under *Extensions in …* move their extensions into the department if they aren't already.
+3. From then on every publish updates Wave as well.
+4. On each shared PBX untick **System Settings → LDAP Server → LDAP Phonebook → LDAP Settings → Display LDAP Contacts on Wave**
+   (otherwise Wave also shows every customer's LDAP phone book). Then Apply Changes.
+
 #### When a customer forgets their password
 **Customers** → pick them → **Reset password** → send them the new one.
 
@@ -906,6 +1074,17 @@ def admin_view():
         st.warning("No data store yet, so new phone systems and customers have to be pasted into Secrets. "
                    "See **How to → One-time setup** to switch it on.")
 
+    for pid in ps:
+        if status[pid][0]:
+            rx = root_extensions(pid)
+            if rx:
+                st.warning(f"**{ps[pid].get('name', pid)}:** {len(rx)} extension(s) sit in the top-level department, so on Wave they can "
+                           f"see **every customer** on this PBX: "
+                           + ", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(rx, key=lambda x: x["extension"])[:15])
+                           + (" …" if len(rx) > 15 else "")
+                           + ". Move each into its customer's department (Customers → Wave contacts → Extensions…, or on the PBX: "
+                             "Contacts → Contact Management → Change Department), then press ↻ Refresh.")
+
     names = ["Customers", "Add customer", "Phone settings", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
     tabs = dict(zip(names, st.tabs(names)))
 
@@ -928,7 +1107,8 @@ def admin_view():
                     rows.append({"Customer": t.get("name", slug), "Login": slug, "Brand": brand_of(slug)["name"],
                                  "Phone system": ps.get(pid, {}).get("name", pid or "—"), "Phone book": dn,
                                  "On PBX": ("✅" if dn in counts else "❌ missing") if online else "? offline",
-                                 "Contacts": counts.get(dn, 0), "Status": "Disabled" if t.get("disabled") else "Active",
+                                 "Contacts": counts.get(dn, 0), "Wave": t.get("wave_dept_name") or "—",
+                                 "Status": "Disabled" if t.get("disabled") else "Active",
                                  "Saved in": "App" if t["_src"] == "store" else "Secrets"})
                 show_df(pd.DataFrame(rows))
                 a, b = columns([2, 1])
@@ -971,6 +1151,7 @@ def admin_view():
                             save(lambda d: d["tenants"][pick].update(brand=nb), f"Brand {pick} as {nb}")
                             st.rerun()
                     st.caption(f"Their login link: {login_link(brand_of(pick)['key'])}")
+                    wave_panel(pick, t)
                 else:
                     st.caption("This customer is set in Secrets, so it's read-only here – use *Phone systems → Move everything from Secrets* to manage it in the app.")
                 _once("once_login", _login_card)
@@ -1013,6 +1194,13 @@ def admin_view():
                     new_brand = st.selectbox("Brand", list(bs), format_func=lambda k: bs[k]["name"], key="new_brand",
                                              help="What the customer sees: name, support email and phone")
                 name = st.text_input("Company name", placeholder="e.g. Acme Plumbing Ltd")
+                w1, w2 = st.columns([1, 1])
+                with w1:
+                    mk_wave = st.toggle("Set up Wave contacts (department)", value=bool(stor), disabled=not stor,
+                                        help="Creates (or reuses) a department for them on the PBX so their Wave app only shows their own contacts")
+                with w2:
+                    ext_text = st.text_input("Their extensions (optional)", placeholder="e.g. 2000-2005, 2010", disabled=not mk_wave,
+                                             help="Moved into their department so their Wave users see their contacts") if stor else ""
                 c1, c2 = st.columns(2)
                 with c1:
                     login = st.text_input("Login / phone book name", value=slugify(name) if name else "",
@@ -1039,6 +1227,26 @@ def admin_view():
                         info = {"title": ("Phone book created on the PBX" if created else "Existing phone book linked")
                                 + f" – {name} is ready.", "login": login, "pw": pw,
                                 "brand_name": bs[new_brand]["name"], "link": login_link(new_brand)}
+                        if stor and mk_wave:
+                            cl = get_client(pid)
+                            want_name = wv.dept_name_for(name)
+                            existing = next((d for d in cl.list_departments() if d["id"] != 1
+                                             and re.sub(r"[^a-z0-9]", "", d["name"].lower()) == re.sub(r"[^a-z0-9]", "", want_name.lower())), None)
+                            dept_id = existing["id"] if existing else cl.add_department(want_name)
+                            rec.update(wave_dept_id=dept_id, wave_dept_name=existing["name"] if existing else want_name)
+                            # merge anything already in that department into the phone book, then mirror
+                            pv = wv.merge_preview(cl.list_contacts(dn_for(book)), cl.list_external(dept_id))
+                            for c in pv["to_book"]:
+                                try:
+                                    cl.add_contact(dn_for(book), c)
+                                except Exception:
+                                    pass
+                            wv.sync(cl, dept_id, cl.list_contacts(dn_for(book)))
+                            wanted = wv.parse_extensions(ext_text or "")
+                            if wanted:
+                                cl.move_users_to_department([u["user_id"] for u in cl.list_extension_users() if u["extension"] in wanted], dept_id)
+                            _apply_if(pid, cl)
+                            info["title"] += f" Wave department: {rec['wave_dept_name']}" + (" (existing)" if existing else " (new)") + "."
                         if stor:
                             save(lambda d: d["tenants"].update({login: rec}), f"Add customer {login}")
                         else:
