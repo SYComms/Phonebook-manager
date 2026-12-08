@@ -761,10 +761,23 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
         ("Max Hits", "50"), ("LDAP Lookup for Incoming Call", "Yes"),
     ]
 
+    dp750 = [
+        ("LDAP Protocol", s["tls"]), ("Server Address", s["host"]), ("Port", s["port"]),
+        ("Base DN", s["base"]), ("User Name", s["user"]), ("Password", pw_txt),
+        ("First Name Attribute", "CallerIDName"), ("Last Name Attribute", "LastName"),
+        ("Work Number Attribute", "AccountNumber"), ("Mobile Number Attribute", "MobileNumber"),
+        ("Home Number Attribute", "HomeNumber"),
+        ("LDAP Filter", "(AccountNumber=*)"),
+        ("LDAP Name Attributes", s["name_attr"]), ("LDAP Number Attributes", s["number_attr"]),
+        ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
+        ("LDAP Display Name", s["display"]), ("LDAP Version", "Version 3"),
+        ("Max. Hits", "50"), ("Search Timeout", "30"), ("LDAP Lookup", "Incoming and outgoing calls"),
+    ]
+
     def as_text(rows):
         return "\n".join(f"{k}: {pw_copy if k in ('LDAP Password', 'Password') else v}" for k, v in rows)
 
-    ty, tg = st.tabs(["Yealink", "Grandstream (GRP26 / DP720)"])
+    ty, tg, td = st.tabs(["Yealink", "Grandstream GRP26", "Grandstream DP750 / DP752 (DECT)"])
     with ty:
         st.caption("On the phone's web page: **Directory → LDAP**. Fill in these fields, leave anything else as it is, press Confirm.")
         settings_table(yealink)
@@ -781,10 +794,19 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
                     f"ldap.display_name = {s['display']}", "ldap.version = 3", "ldap.call_in_lookup = 1", "ldap.ldap_sort = 1",
                 ]), language="ini")
     with tg:
-        st.caption("On the phone's web page: **Phonebook → LDAP** (DP720: on the DP750/752 base station). Fill in these fields and Save & Apply.")
+        st.caption("On the phone's web page: **Phonebook → LDAP**. Fill in these fields and Save & Apply.")
         settings_table(grandstream)
         with st.expander("Copy all as text"):
             st.code(as_text(grandstream), language="text")
+    with td:
+        st.caption("On the **DP750/DP752 base station's** web page: **Phonebook → Global Phonebook LDAP Settings**. "
+                   "The DP720 handsets search through the base. Needs base firmware 1.0.2.16 or later.")
+        settings_table(dp750)
+        st.caption("Easy to miss on the DP750: **User Name and Password must be filled in** (these PBXs don't allow anonymous "
+                   "LDAP), and the **Server Address is just the IP** – no ldap:// in front, no port on the end. "
+                   "After saving, reboot the base, then on a handset: Menu → Phonebook → LDAP → search.")
+        with st.expander("Copy all as text"):
+            st.code(as_text(dp750), language="text")
     if admin:
         render_html('<div class="pe-note">The <b>Base</b> keeps customers apart – each phone only searches its own '
                     '<code>ou=…</code>. Never give a customer\'s phone <code>dc=pbx,dc=com</code> or <code>ou=pbx</code> '
