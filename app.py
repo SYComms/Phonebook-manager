@@ -17,6 +17,18 @@ from urllib.parse import urlparse
 import pandas as pd
 import streamlit as st
 
+import importlib
+
+import ucm as _ucm_mod
+import phonebook as _pb_mod
+import store as _store_mod
+import wave as _wave_mod
+
+# Streamlit Cloud re-runs app.py after a GitHub push but can keep OLD copies of these helper files in memory.
+# Reloading them every run (cheap) means a push always takes full effect – no reboot needed.
+for _m in (_ucm_mod, _pb_mod, _store_mod, _wave_mod):
+    importlib.reload(_m)
+
 import phonebook as pb
 from store import GitHubStore, LocalStore, StoreError, new_key
 import wave as wv
