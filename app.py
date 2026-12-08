@@ -499,12 +499,48 @@ def publish(client, dn, changes, apply=True, wave_dept=None) -> dict:
     return {"done": done, "errors": errors, "applied": applied, "at": time.strftime("%H:%M"), "wave": wave_res}
 
 
+def load_wave_contacts(client, dept_id, force=False):
+    """Wave-only customers: their contact list IS their department's External Contacts."""
+    key = f"contacts::{id(client)}::wave{dept_id}"
+    if force or key not in st.session_state:
+        seen, out = set(), []
+        for w in client.list_external(int(dept_id)):
+            c = wv.from_wave(w)
+            if c["accountnumber"] and c["accountnumber"] not in seen:
+                seen.add(c["accountnumber"])
+                out.append(c)
+        st.session_state[key] = sorted(out, key=lambda c: (c["calleridname"] or c["accountnumber"]).lower())
+    return st.session_state[key]
+
+
+def publish_wave_only(client, dept_id, current, changes, apply=True) -> dict:
+    want = {c["accountnumber"]: c for c in current}
+    for c in changes["remove"]:
+        want.pop(c["accountnumber"], None)
+    for c in changes["update"] + changes["add"]:
+        want[c["accountnumber"]] = c
+    with st.spinner("Updating your Wave contacts…"):
+        r = wv.sync(client, int(dept_id), list(want.values()))
+    errors = [{"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]} for e in r["errors"]]
+    changed = r["added"] + r["updated"] + r["removed"]
+    applied = False
+    if apply and changed:
+        try:
+            client.apply_changes()
+            applied = True
+        except Exception as e:
+            errors.append({"Contact": "-", "Number": "-", "Action": "apply", "Error": str(e)[:160]})
+    return {"done": changed, "errors": errors, "applied": applied, "at": time.strftime("%H:%M"), "wave": r}
+
+
 # ============================================================ tenant view
 def tenant_view(slug: str, as_admin=False):
     t = tenants().get(slug, {})
     prefix = t.get("phonebook", slug)
     dn = dn_for(prefix)
     name = t.get("name", slug)
+    wave_only = bool(t.get("wave_only"))
+    wdept = t.get("wave_dept_id")
     pid = tenant_pbx(slug)
     client = get_client(pid)
     hero_slot = st.empty()
@@ -522,7 +558,12 @@ def tenant_view(slug: str, as_admin=False):
     try:
         if client is None:
             raise UCMError("this customer's phone system isn't set up in Secrets")
-        contacts = load_contacts(client, dn)
+        if wave_only:
+            if not wdept:
+                raise UCMError("this customer isn't linked to a Wave department yet")
+            contacts = load_wave_contacts(client, wdept)
+        else:
+            contacts = load_contacts(client, dn)
     except Exception as e:
         online = False
         st.error(f"Couldn't reach the phone system just now. Please try again shortly. ({str(e)[:120]})")
@@ -531,10 +572,11 @@ def tenant_view(slug: str, as_admin=False):
     with st.container(key="card-current"):
         c1, c2, c3 = st.columns([3, 1, 1])
         with c1:
-            section_header("01", "Your phone book", f"{len(contacts)} contacts your phones can search right now")
+            section_header("01", "Your phone book", f"{len(contacts)} contacts in your company directory (Wave app and desk phones)" if wave_only
+                           else f"{len(contacts)} contacts your phones can search right now")
         with c2:
             if st.button("↻ Refresh", key="refresh", **FULL_WIDTH):
-                st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
+                st.session_state.pop(f"contacts::{id(client)}::wave{wdept}" if wave_only else f"contacts::{id(client)}::{dn}", None)
                 st.rerun()
         with c3:
             st.download_button("Download CSV", pb.export_csv(contacts), file_name=f"{prefix}-phonebook.csv",
@@ -604,8 +646,9 @@ def tenant_view(slug: str, as_admin=False):
                 st.warning(f"Published {result['done']} change(s) at {result['at']}, but {len(result['errors'])} didn't go through:")
                 show_df(pd.DataFrame(result["errors"]))
             else:
-                st.success(f"Done – {result['done']} change(s) published at {result['at']}. Your phones will see them on their next search."
-                           + (" Your Wave app contacts have been updated too." if result.get("wave") else ""))
+                st.success(f"Done – {result['done']} change(s) published at {result['at']}. "
+                           + ("" if wave_only else "Your phones will see them on their next search.")
+                           + ("Your company directory (Wave app and desk phones) is up to date." if wave_only else (" Your Wave app contacts have been updated too." if result.get("wave") else "")))
             if result["done"] and not result["applied"]:
                 st.info("Changes are saved on the phone system and will go live after the next system update.")
         if not pending:
@@ -653,10 +696,11 @@ def tenant_view(slug: str, as_admin=False):
                     st.session_state["up_gen"] = st.session_state.get("up_gen", 0) + 1
                     st.rerun()
             if go:
-                res = publish(client, dn, changes, auto_apply(pid), t.get("wave_dept_id"))
+                res = (publish_wave_only(client, wdept, contacts, changes, auto_apply(pid)) if wave_only
+                       else publish(client, dn, changes, auto_apply(pid), t.get("wave_dept_id")))
                 st.session_state[f"result::{slug}"] = res
                 st.session_state.pop(f"pending::{slug}", None)
-                st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
+                st.session_state.pop(f"contacts::{id(client)}::wave{wdept}" if wave_only else f"contacts::{id(client)}::{dn}", None)
                 st.session_state["up_gen"] = st.session_state.get("up_gen", 0) + 1
                 st.session_state["ed_gen"] = st.session_state.get("ed_gen", 0) + 1
                 st.rerun()
@@ -664,8 +708,15 @@ def tenant_view(slug: str, as_admin=False):
     # ---------------------------------------------------- 04 phone setup
     with st.container(key="card-setup"):
         section_header("04", "Set up your phones", "The settings that point your desk phones at this phone book")
-        with st.expander("Show phone settings", expanded=False):
-            phone_setup_panel(slug, admin=as_admin, key=f"tv::{slug}")
+        if wave_only and as_admin:
+            with st.expander("Show phone settings (admin)", expanded=False):
+                phone_setup_panel(slug, admin=True, key=f"tv::{slug}")
+        elif wave_only:
+            st.caption("Your contacts appear in the Wave app automatically. Your desk phones are set up by "
+                       f"{brand_of(slug)['name']} support – {support_line(brand_of(slug))}.")
+        else:
+            with st.expander("Show phone settings", expanded=False):
+                phone_setup_panel(slug, admin=as_admin, key=f"tv::{slug}")
 
     # hero last so the stepper reflects this run
     steps = [("Prepare", "done" if pending or result else "active"),
@@ -695,11 +746,31 @@ def sidebar_brand(label=None):
 
 
 # ============================================================ admin view
-def ldap_settings(prefix: str, pid: str) -> dict:
+def ldap_esc(v: str) -> str:
+    """Escape a value for use inside an LDAP filter."""
+    return "".join({"\\": r"\5c", "(": r"\28", ")": r"\29", "*": r"\2a"}.get(ch, ch) for ch in str(v))
+
+
+def ldap_settings(prefix: str, pid: str, dept: str | None = None) -> dict:
     p = pbxs().get(pid, {})
     host = p.get("ldap_server") or urlparse(_url(p)).hostname or "your-pbx"
+    if dept:
+        # Department method (Richard's standard): one shared LDAP tree, each phone filters on its customer's department
+        d = ldap_esc(dept)
+        return {
+            "host": host, "port": str(p.get("ldap_port", 389)), "tls": p.get("ldap_tls") or "StartTLS",
+            "base": f"ou=pbx,{BASE_DN}",
+            "user": p.get("bind_dn", f"cn=admin,{BASE_DN}"),
+            "password": p.get("bind_password", ""),
+            "name_filter": f"(&(Department={d})(CallerIDName=%))",
+            "number_filter": f"(&(Department={d})(AccountNumber=%))",
+            "name_attr": "CallerIDName",
+            "number_attr": "AccountNumber",
+            "display": "%CallerIDName",
+            "dept": dept,
+        }
     return {
-        "host": host, "port": str(p.get("ldap_port", 389)), "tls": p.get("ldap_tls", "LDAP"),
+        "host": host, "port": str(p.get("ldap_port", 389)), "tls": p.get("ldap_tls") or "LDAP",
         "base": dn_for(prefix),
         "user": p.get("bind_dn", f"cn=admin,{BASE_DN}"),
         "password": p.get("bind_password", ""),
@@ -709,6 +780,9 @@ def ldap_settings(prefix: str, pid: str) -> dict:
         "number_attr": "AccountNumber MobileNumber HomeNumber",
         "display": "%CallerIDName",
     }
+
+
+TLS_YEALINK = {"LDAP": 0, "STARTTLS": 1, "LDAPS": 2}   # Yealink ldap.tls_mode: 0 LDAP, 1 LDAP TLS Start, 2 LDAPS
 
 
 def settings_table(rows):
@@ -767,12 +841,43 @@ def pbx_status(pid):
                              VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _dept_list(pid, key):
+    return get_client(pid).list_departments()
+
+
+def dept_list(pid):
+    try:
+        return _dept_list(pid, (VERSION, st.session_state.get("dept_gen", 0)))
+    except Exception:
+        return []
+
+
 def _apply_if(pid, client):
     if auto_apply(pid):
         try:
             client.apply_changes()
         except Exception:
             pass
+
+
+def _extension_mover(slug, client, pid, d, users, dmap):
+    members = [u for u in users if u["department_id"] == d["id"]]
+    with st.expander(f"Extensions in {d['name']} ({len(members)})"):
+        if members:
+            st.caption(", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(members, key=lambda x: x["extension"])))
+        rng = st.text_input("Move extensions into this department", placeholder="e.g. 2000-2010, 2015", key=f"wext::{slug}")
+        want = wv.parse_extensions(rng)
+        found = [u for u in users if u["extension"] in want]
+        if want:
+            others = [u for u in found if u["department_id"] not in (1, d["id"])]
+            st.caption(f"{len(found)} of {len(want)} extension(s) found on this PBX."
+                       + (f" {len(others)} are currently in another customer's department: "
+                          + ", ".join(f"{u['extension']} ({dmap.get(u['department_id'], {}).get('name', '?')})" for u in others) if others else ""))
+        if st.button("Move them", key=f"wmove::{slug}", disabled=not found):
+            client.move_users_to_department([u["user_id"] for u in found], d["id"])
+            _apply_if(pid, client)
+            st.success(f"Moved {len(found)} extension(s) into {d['name']}.")
 
 
 def wave_panel(slug: str, t: dict):
@@ -792,6 +897,29 @@ def wave_panel(slug: str, t: dict):
         return
     dmap = {d["id"]: d for d in depts}
     linked = t.get("wave_dept_id")
+    if st.session_state.get("wave_done"):
+        msg, errs = st.session_state.pop("wave_done")
+        st.success(msg)
+        for e in errs[:10]:
+            st.caption(f"⚠ {e}")
+
+    if t.get("wave_only") and linked and int(linked) in dmap:
+        d = dmap[int(linked)]
+        try:
+            users = client.list_extension_users()
+            n_wave = len(client.list_external(d["id"]))
+        except Exception as e:
+            users, n_wave = [], "?"
+            st.error(str(e))
+        members = [u for u in users if u["department_id"] == d["id"]]
+        par = dmap.get(d["father_id"]) if d["father_id"] not in (0, 1) else None
+        st.info(f"**Department method** – {(par['name'] + ' → ') if par else ''}**{d['name']}** · {len(members)} extension(s) · "
+                f"{n_wave} contact(s). One contact list for their Wave app and (once set up) their desk phones.")
+        if d["policy_id"] != 3 or (par and par["policy_id"] != 3):
+            st.warning("Set Contact Privileges to 'Department & Sub-Department Contacts' on the PBX (Contacts → Department "
+                       "Management) – at the moment this customer can see other customers' contacts.")
+        _extension_mover(slug, client, pid, d, users, dmap)
+        return
 
     if linked and int(linked) in dmap:
         d = dmap[int(linked)]
@@ -820,21 +948,19 @@ def wave_panel(slug: str, t: dict):
             if st.button("Unlink (keeps Wave contacts)", key=f"wunlink::{slug}", **FULL_WIDTH):
                 save(lambda dd: [dd["tenants"][slug].pop(k, None) for k in ("wave_dept_id", "wave_dept_name")], f"Unlink Wave for {slug}")
                 st.rerun()
-        with st.expander(f"Extensions in {d['name']} ({len(members)})"):
-            if members:
-                st.caption(", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(members, key=lambda x: x["extension"])))
-            rng = st.text_input("Move extensions into this department", placeholder="e.g. 2000-2010, 2015", key=f"wext::{slug}")
-            want = wv.parse_extensions(rng)
-            found = [u for u in users if u["extension"] in want]
-            if want:
-                others = [u for u in found if u["department_id"] not in (1, d["id"])]
-                st.caption(f"{len(found)} of {len(want)} extension(s) found on this PBX."
-                           + (f" {len(others)} are currently in another customer's department: "
-                              + ", ".join(f"{u['extension']} ({dmap.get(u['department_id'], {}).get('name', '?')})" for u in others) if others else ""))
-            if st.button("Move them", key=f"wmove::{slug}", disabled=not found):
-                client.move_users_to_department([u["user_id"] for u in found], d["id"])
-                _apply_if(pid, client)
-                st.success(f"Moved {len(found)} extension(s) into {d['name']}.")
+        with st.expander("Switch to the department method (recommended)"):
+            st.caption(f"Copies their phone book into **{d['name']}** one last time, then the department becomes their only contact "
+                       f"list (Wave and desk phones). Their old phone book ({dn}) is left on the PBX untouched – re-point their "
+                       "desk phones using Phone settings, then you can delete it on the PBX.")
+            if st.button("Switch now", key=f"wswitch::{slug}"):
+                with st.spinner("Copying…"):
+                    r = wv.sync(client, d["id"], client.list_contacts(dn))
+                    _apply_if(pid, client)
+                save(lambda dd: dd["tenants"][slug].update(wave_only=True), f"Switch {slug} to the department method")
+                st.session_state["wave_done"] = (f"{t.get('name', slug)} now uses the department method – {r['added']} added, "
+                                                 f"{r['updated']} updated, {r['same']} already there.", r["errors"])
+                st.rerun()
+        _extension_mover(slug, client, pid, d, users, dmap)
         return
 
     if linked:
@@ -897,15 +1023,23 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
     """Yealink / Grandstream LDAP settings for one customer. Customers never see the LDAP password."""
     t = tenants().get(slug, {})
     pid = tenant_pbx(slug)
-    s = ldap_settings(t.get("phonebook", slug), pid)
+    dept_mode = bool(t.get("wave_only"))
+    if dept_mode and not t.get("wave_dept_name"):
+        st.warning("This customer isn't linked to a department yet.")
+        return
+    s = ldap_settings(t.get("phonebook", slug), pid, dept=t.get("wave_dept_name") if dept_mode else None)
     label = t.get("name", slug)
+    if dept_mode and admin:
+        st.warning("**Hold – not for customer handsets yet.** These settings work, but the phone still logs in with the PBX's "
+                   "master LDAP login, and the department filter isn't a security control (a customer could change it and see "
+                   "other customers). Roll out once restricted per-customer LDAP logins are sorted.")
     if admin:
         st.caption(f"Phone system: {pbx_label(pid)}")
         show_pw = st.toggle("Show LDAP password", value=False, key=f"{key}::pw") if s["password"] else False
         pw_txt = s["password"] if show_pw else ("•••••••• (LDAP root password)" if s["password"]
                                                 else "LDAP Root Password from this PBX's LDAP Server page")
         pw_copy = s["password"] if show_pw else "<LDAP password>"
-    elif pbxs().get(pid, {}).get("show_ldap_password") and s["password"]:
+    elif not dept_mode and pbxs().get(pid, {}).get("show_ldap_password") and s["password"]:
         show_pw = True   # switched on per PBX by an admin (Phone systems tab)
         pw_txt = pw_copy = s["password"]
     else:
@@ -913,10 +1047,11 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
         b = brand_of(slug)
         pw_txt = f"Set by {b['name']} support – {support_line(b)}"
         pw_copy = f"(ask {b['name']} support)"
+    tls_yl = {"STARTTLS": "LDAP TLS Start", "LDAPS": "LDAPS"}.get(str(s["tls"]).upper(), "LDAP")
     yealink = [
         ("LDAP Enable", "ON"), ("LDAP Label", label),
         ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
-        ("LDAP TLS Mode", s["tls"]), ("LDAP Server Address", s["host"]), ("Port", s["port"]),
+        ("LDAP TLS Mode", tls_yl), ("LDAP Server Address", s["host"]), ("Port", s["port"]),
         ("LDAP Username", s["user"]), ("LDAP Password", pw_txt), ("LDAP Base", s["base"]),
         ("Max Hits", "50"), ("LDAP Name Attributes", s["name_attr"]),
         ("LDAP Number Attributes", s["number_attr"]), ("LDAP Display Name", s["display"]),
@@ -958,7 +1093,7 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
             with st.expander("Yealink auto-provisioning (.cfg) lines"):
                 st.code("\n".join([
                     "ldap.enable = 1", f"ldap.name_filter = {s['name_filter']}", f"ldap.number_filter = {s['number_filter']}",
-                    f"ldap.tls_mode = {1 if str(s['tls']).upper() == 'LDAPS' else 0}", f"ldap.host = {s['host']}", f"ldap.port = {s['port']}",
+                    f"ldap.tls_mode = {TLS_YEALINK.get(str(s['tls']).upper(), 0)}", f"ldap.host = {s['host']}", f"ldap.port = {s['port']}",
                     f"ldap.base = {s['base']}", f"ldap.user = {s['user']}", f"ldap.password = {pw_copy}",
                     "ldap.max_hits = 50", f"ldap.name_attr = {s['name_attr']}", f"ldap.numb_attr = {s['number_attr']}",
                     f"ldap.display_name = {s['display']}", "ldap.version = 3", "ldap.call_in_lookup = 1", "ldap.ldap_sort = 1",
@@ -977,7 +1112,15 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
                    "After saving, reboot the base, then on a handset: Menu → Phonebook → LDAP → search.")
         with st.expander("Copy all as text"):
             st.code(as_text(dp750), language="text")
-    if admin:
+    if str(s["tls"]).upper() in ("STARTTLS", "LDAPS"):
+        st.caption("Encrypted LDAP: the PBX uses our private certificate (SY Comms GCC6010 Private CA). If a phone won't connect "
+                   "with encryption on, upload that CA certificate to the phone's trusted certificates first. Grandstream "
+                   "phones that don't offer StartTLS: use LDAP until we've tested them.")
+    if admin and dept_mode:
+        render_html(f'<div class="pe-note">Department method: every customer shares the Base <code>ou=pbx,dc=pbx,dc=com</code> '
+                    f'and the phone only searches department <b>{esc(s["dept"])}</b> (their Wave contacts plus their own '
+                    'extensions). Never send a customer the LDAP password.</div>')
+    elif admin:
         render_html('<div class="pe-note">The <b>Base</b> keeps customers apart – each phone only searches its own '
                     '<code>ou=…</code>. Never give a customer\'s phone <code>dc=pbx,dc=com</code> or <code>ou=pbx</code> '
                     '(that shows every tenant). The LDAP password is the PBX\'s master LDAP login – it is never shown in '
@@ -1013,39 +1156,47 @@ def _login_card(info):
 
 
 HOW_TO = """
+#### How contacts work now (department method)
+Each customer has **one contact list**: the PBX's Company Contacts in their own (sub-)department.
+- **Wave** shows it automatically – department Contact Privileges keep customers apart.
+- **Desk phones** read the same contacts from the PBX's LDAP (Base `ou=pbx,dc=pbx,dc=com`) with a filter on their department,
+  e.g. `(&(Department=Rehal)(CallerIDName=%))` – their own extensions come back too.
+- Customers update it themselves in this app (CSV upload or edit), and that's the only import needed.
+
 #### Add a new phone system (PBX)
-1. **Check you can sign in** to the PBX web page, e.g. `https://185.195.118.51`, and note the **username and password** you used. That web login is all the app needs – **no API user is required**.
-2. On the PBX go to **System Settings → LDAP Server → LDAP Server Configurations** and confirm **Enable LDAP Server** is ticked. You'll need the **Root Password** from this page – if nobody knows it, ask before changing it: other customers' phones on that PBX may already use it.
-3. Here in the app open **Phone systems → Add a phone system**, fill in the name, WAN IP, web login and LDAP root password and press **Test & save**. It only saves if the login works.
-4. If it fails with *wrong username or password*, stop and check the details – repeated failures can lock the PBX login.
+1. Check you can sign in to the PBX web page and note the **username and password** – that web login is all the app needs.
+2. On the PBX: **System Settings → LDAP Server**: *Enable LDAP Server* ticked; **LDAP Phonebook → LDAP Settings → Display LDAP Contacts on Wave: OFF**.
+3. Here: **Phone systems → Add a phone system** → name, WAN IP, web login, LDAP root password → **Test & save**.
+4. If it fails with *wrong username or password*, stop and check – repeated failures can lock the PBX login.
 
 #### Add a customer
-1. **Add customer** → pick their phone system → type the company name.
-2. If the customer already has a phone book on that PBX (shown under *Customers*), type that name as the login so their contacts are kept.
-3. Press **Create** – they're live straight away. Copy the login details and email them to the customer.
+1. **Add customer** → phone system → brand → company name. Leave *Department method* and *Company department with a sub-department* on.
+2. Check the two names (e.g. `Rehal_Autohaus` → `Rehal`). The sub-department name is what the desk phones filter on, so it must be unique on that PBX.
+3. Type their extensions (e.g. `1015-1018`) – they're moved into the sub-department.
+4. **Create customer** – the app creates both departments with *Department & Sub-Department Contacts*, moves the extensions,
+   applies changes and gives you a login to send the customer.
 
-#### Set up the customer's phones
-1. **Phone settings** → pick the customer → Yealink or Grandstream tab.
-2. Copy each value into the phone's web page (Yealink: *Directory → LDAP*; Grandstream: *Phonebook → LDAP*). Turn on **Show LDAP password** to see the password.
-3. Yealink only: *Directory → Settings* → move LDAP into the enabled list and into *Search Source List in Dialing*.
-4. Test: search for a name on the phone, then ring the phone from a number in the phone book – the name should show.
+#### Customers already on the PBX (no login yet)
+**Departments** tab → pick the PBX → check the table (⚠ = can see other customers or sits in the top level) →
+tick the ones to bring in → **Bring into the app**. They arrive admin-managed (no login). Press **Reset password** on the
+Customers tab when you want to give them a login.
 
-#### Wave app contacts (shared PBXs)
-Wave shows contacts **by department**, so each customer must have their own department with Contact Privileges
-"Department & Sub-Department Contacts".
-1. **Customers** → pick the customer → **Wave contacts** → choose their department (or create one) → **Preview** → **Link & sync now**.
-   Anything already in their department is added to their phone book first – nothing is lost.
-2. Under *Extensions in …* move their extensions into the department if they aren't already.
-3. From then on every publish updates Wave as well.
-4. On each shared PBX untick **System Settings → LDAP Server → LDAP Phonebook → LDAP Settings → Display LDAP Contacts on Wave**
-   (otherwise Wave also shows every customer's LDAP phone book). Then Apply Changes.
+#### Customers on the old method (their own ou=… phone book)
+Customers → pick them → Wave contacts → **Switch to the department method**. Their contacts are copied into the department;
+the old phone book is left on the PBX until their phones are re-pointed, then delete it on the PBX.
+
+#### Set up the customer's phones – ON HOLD for shared PBXs
+The settings are on **Phone settings** (Yealink / GRP26 / DP750 tabs, StartTLS on port 389). Don't roll them out to customer
+handsets on a shared PBX until restricted per-customer LDAP logins are sorted – today a phone must use the master LDAP login,
+and the filter isn't a security control.
 
 #### When a customer forgets their password
 **Customers** → pick them → **Reset password** → send them the new one.
 
 #### Golden rules
-- Each customer's phones must use **their own** Base (`ou=theirname,dc=pbx,dc=com`) – never `dc=pbx,dc=com` or `ou=pbx`, which show every tenant.
-- The LDAP password is the PBX's master LDAP login – only switch on *Show LDAP password to customers* for a PBX that has a single customer.
+- Never give a customer the LDAP root password, and never switch on *Show LDAP password to customers* on a shared PBX.
+- Never switch on *Display LDAP Contacts on Wave* on a shared PBX.
+- Never send LDAP logins over an unencrypted connection; rotate any password exposed during testing.
 """
 
 
@@ -1056,6 +1207,7 @@ def admin_view():
     data, store_err = store_data()
     owner = bool(st.session_state.get("owner"))
     who = st.session_state.get("who", "admin")
+    who_am = who
     status = {pid: pbx_status(pid) for pid in ps}
     any_online = any(v[0] for v in status.values())
 
@@ -1087,17 +1239,31 @@ def admin_view():
                    "See **How to → One-time setup** to switch it on.")
 
     for pid in ps:
-        if status[pid][0]:
-            rx = root_extensions(pid)
+        if ps[pid].get("show_ldap_password") and sum(1 for s_ in ts if tenant_pbx(s_) == pid) > 1:
+            st.error(f"**{ps[pid].get('name', pid)}:** *Show LDAP password to customers* is on, but this PBX has more than one customer. "
+                     "Turn it off (Phone systems → Settings) – the master LDAP login must never go to customers on a shared PBX.")
+        if status[pid][0] and not ps[pid].get("skip_root_check"):
+            allowed = {str(x) for x in (ps[pid].get("root_ok") or [])}
+            rx = [u for u in root_extensions(pid) if u["extension"] not in allowed]
             if rx:
                 st.warning(f"**{ps[pid].get('name', pid)}:** {len(rx)} extension(s) sit in the top-level department, so on Wave they can "
                            f"see **every customer** on this PBX: "
                            + ", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(rx, key=lambda x: x["extension"])[:15])
                            + (" …" if len(rx) > 15 else "")
                            + ". Move each into its customer's department (Customers → Wave contacts → Extensions…, or on the PBX: "
-                             "Contacts → Contact Management → Change Department), then press ↻ Refresh.")
+                             "Contacts → Contact Management → Change Department), then press ↻ Refresh. "
+                             "If they're your own staff or services and are meant to see everyone, mark them as yours.")
+                if stor and ps[pid]["_src"] == "store":
+                    with st.expander(f"Mark some of these as ours on {ps[pid].get('name', pid)}"):
+                        keep = st.multiselect("Allowed to see every customer", [u["extension"] for u in rx],
+                                              format_func=lambda e, rx=rx: next((f"{u['extension']} {u['name']}".strip() for u in rx if u["extension"] == e), e),
+                                              key=f"rootok::{pid}")
+                        if st.button("These are ours – stop flagging them", key=f"rootokb::{pid}", disabled=not keep):
+                            save(lambda d, pid=pid, keep=keep: d["pbx"][pid].update(
+                                root_ok=sorted(set(d["pbx"][pid].get("root_ok") or []) | set(keep))), f"Allow top-level extensions on {pid}")
+                            st.rerun()
 
-    names = ["Customers", "Add customer", "Phone settings", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
+    names = ["Customers", "Add customer", "Departments", "Phone settings", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
     tabs = dict(zip(names, st.tabs(names)))
 
     # ---------------------------------------------------- customers
@@ -1116,11 +1282,13 @@ def admin_view():
                     pid = tenant_pbx(slug)
                     dn = dn_for(t.get("phonebook", slug))
                     online, counts, _ = status.get(pid, (False, {}, ""))
+                    wo = bool(t.get("wave_only"))
                     rows.append({"Customer": t.get("name", slug), "Login": slug, "Brand": brand_of(slug)["name"],
-                                 "Phone system": ps.get(pid, {}).get("name", pid or "—"), "Phone book": dn,
-                                 "On PBX": ("✅" if dn in counts else "❌ missing") if online else "? offline",
-                                 "Contacts": counts.get(dn, 0), "Wave": t.get("wave_dept_name") or "—",
-                                 "Status": "Disabled" if t.get("disabled") else "Active",
+                                 "Phone system": ps.get(pid, {}).get("name", pid or "—"), "Method": "Department" if wo else "Own phone book (old)",
+                                 "Phone book": f"Department {t.get('wave_dept_name', '?')}" if wo else dn,
+                                 "On PBX": "Dept" if wo else (("✅" if dn in counts else "❌ missing") if online else "? offline"),
+                                 "Contacts": "—" if wo else counts.get(dn, 0), "Wave": t.get("wave_dept_name") or "—",
+                                 "Status": "Admin-managed" if t.get("admin_managed") else ("Disabled" if t.get("disabled") else "Active"),
                                  "Saved in": "App" if t["_src"] == "store" else "Secrets"})
                 show_df(pd.DataFrame(rows))
                 a, b = columns([2, 1])
@@ -1136,7 +1304,12 @@ def admin_view():
                     with c1:
                         if st.button("Reset password", **FULL_WIDTH):
                             pw = generate_password()
-                            save(lambda d: d["tenants"][pick].update(password_hash=hash_password(pw)), f"Reset password for {pick}")
+                            def _rp(d, pick=pick, pw=pw):
+                                rec = d["tenants"][pick]
+                                rec["password_hash"] = hash_password(pw)
+                                if rec.pop("admin_managed", None):
+                                    rec["disabled"] = False
+                            save(_rp, f"Reset password for {pick}")
                             bb = brand_of(pick)
                             st.session_state["once_login"] = {"title": f"New password for {t.get('name', pick)}", "login": pick, "pw": pw,
                                                               "brand_name": bb["name"], "link": login_link(bb["key"])}
@@ -1194,7 +1367,7 @@ def admin_view():
     # ---------------------------------------------------- add customer
     with tabs["Add customer"]:
         with st.container(key="card-new"):
-            section_header("02", "Add a customer", "Creates (or links) their phone book on the PBX and gives them a login")
+            section_header("02", "Add a customer", "Creates their department on the PBX and gives them a login")
             if not ps:
                 st.info("Add a phone system first on the Phone systems tab.")
             else:
@@ -1205,76 +1378,222 @@ def admin_view():
                 with b2:
                     new_brand = st.selectbox("Brand", list(bs), format_func=lambda k: bs[k]["name"], key="new_brand",
                                              help="What the customer sees: name, support email and phone")
-                name = st.text_input("Company name", placeholder="e.g. Acme Plumbing Ltd")
-                w1, w2 = st.columns([1, 1])
-                with w1:
-                    mk_wave = st.toggle("Set up Wave contacts (department)", value=bool(stor), disabled=not stor,
-                                        help="Creates (or reuses) a department for them on the PBX so their Wave app only shows their own contacts")
-                with w2:
-                    ext_text = st.text_input("Their extensions (optional)", placeholder="e.g. 2000-2005, 2010", disabled=not mk_wave,
-                                             help="Moved into their department so their Wave users see their contacts") if stor else ""
+                name = st.text_input("Company name", placeholder="e.g. Rehal Autohaus Ltd", key=f"new_name::{st.session_state.get('new_gen', 0)}")
+                method = st.radio("How their contacts are kept", ["dept", "book"], horizontal=True, key="new_method",
+                                  index=0 if stor else 1, disabled=not stor,
+                                  format_func=lambda k: "Department method (standard)" if k == "dept" else "Separate phone book (old method)",
+                                  help="Department method: one contact list in the PBX's Company Contacts – shows in Wave and, "
+                                       "via a department filter, on desk phones. Needs the data store.")
+                if method == "dept":
+                    two = st.toggle("Company department with a sub-department (engineering standard)", value=True, key="new_two",
+                                    help="e.g. Rehal_Autohaus → Rehal. Extensions and contacts go in the sub-department.")
+                    base_nm = wv.dept_name_for(name) if name else ""
+                    d1, d2 = st.columns(2)
+                    with d1:
+                        par_nm = st.text_input("Company department", value=base_nm, key=f"new_par::{base_nm}",
+                                               disabled=not two) if two else ""
+                    with d2:
+                        sub_nm = st.text_input("Sub-department (used in the phones' filter)" if two else "Department",
+                                               value=(base_nm.split("_")[0] if two else base_nm), key=f"new_sub::{base_nm}::{two}").strip()
+                    ext_text = st.text_input("Their extensions (optional)", placeholder="e.g. 1015-1018",
+                                             help="Moved into their (sub-)department")
+                    pdepts = dept_list(pid) if status[pid][0] else []
+                    clash = next((d for d in pdepts if sub_nm and d["name"].lower() == sub_nm.lower()), None)
+                    clash_owner = next((s_ for s_, t_ in ts.items() if clash and tenant_pbx(s_) == pid
+                                        and str(t_.get("wave_dept_id")) == str(clash["id"])), None)
+                    if clash_owner:
+                        st.error(f"Department {clash['name']} already belongs to {ts[clash_owner].get('name', clash_owner)} – pick another name.")
+                    elif clash:
+                        st.info(f"Department {clash['name']} already exists on this PBX – it'll be linked, nothing is deleted.")
+                    if sub_nm and not re.fullmatch(r"[A-Za-z0-9_&\- ]{2,40}", sub_nm):
+                        st.warning("Keep department names to letters, numbers, spaces, _ - & (2–40 characters).")
+                else:
+                    mk_wave = st.toggle("Also set up Wave contacts (department)", value=False, disabled=not stor)
+                    ext_text = st.text_input("Their extensions (optional)", placeholder="e.g. 2000-2005, 2010", disabled=not mk_wave) if stor else ""
                 c1, c2 = st.columns(2)
                 with c1:
-                    login = st.text_input("Login / phone book name", value=slugify(name) if name else "",
-                                          help="Lowercase letters and numbers only. Also the phone book: ou=<this>,dc=pbx,dc=com. "
-                                               "Use an existing phone book's name (e.g. caleral) to link it.").strip().lower()
+                    login = st.text_input("Login", value=slugify(name) if name else "",
+                                          help="Lowercase letters and numbers only." + (" Also the phone book: ou=<this>,dc=pbx,dc=com. "
+                                               "Use an existing phone book's name (e.g. caleral) to link it." if method == "book" else "")).strip().lower()
                 with c2:
-                    st.text_input("Phone book DN", value=dn_for(login) if login else "", disabled=True)
+                    st.text_input("Phone book", value=(f"Department {sub_nm}" if method == "dept" else (dn_for(login) if login else "")), disabled=True)
                 valid = bool(re.fullmatch(r"[a-z0-9]{2,24}", login or "")) and login not in ("admin", "pbx") and login not in staff()
                 if login and not valid:
                     st.warning("Use 2–24 lowercase letters/numbers (not 'admin', 'pbx' or a staff username).")
-                match = next((d for d in status[pid][1] if login and d.lower() == dn_for(login).lower()), None)
+                match = next((d for d in status[pid][1] if method == "book" and login and d.lower() == dn_for(login).lower()), None)
                 book = match.split(",")[0][3:] if match else login
                 if match:
                     st.info(f"That phone book already exists on this PBX as {match} ({status[pid][1][match]} contacts) – it'll be linked, nothing is deleted.")
                 if login in ts:
                     st.warning("That login already exists – choose another name, or use Customers → Reset password.")
+                blocked = method == "dept" and (not sub_nm or bool(clash_owner) or (two and not par_nm)
+                                                or not re.fullmatch(r"[A-Za-z0-9_&\- ]{2,40}", sub_nm or ""))
                 if st.button("Create customer", type="primary",
-                             disabled=not (name and valid) or not status[pid][0] or login in ts):
+                             disabled=not (name and valid) or not status[pid][0] or login in ts or blocked):
                     try:
-                        created = get_client(pid).ensure_phonebook(book)
                         pw = generate_password()
-                        rec = {"name": name.strip(), "pbx": pid, "brand": new_brand, "phonebook": book, "password_hash": hash_password(pw),
+                        cl = get_client(pid)
+                        info = {"login": login, "pw": pw, "brand_name": bs[new_brand]["name"], "link": login_link(new_brand)}
+                        rec = {"name": name.strip(), "pbx": pid, "brand": new_brand, "password_hash": hash_password(pw),
                                "created": time.strftime("%Y-%m-%d"), "created_by": who}
-                        info = {"title": ("Phone book created on the PBX" if created else "Existing phone book linked")
-                                + f" – {name} is ready.", "login": login, "pw": pw,
-                                "brand_name": bs[new_brand]["name"], "link": login_link(new_brand)}
-                        if stor and mk_wave:
-                            cl = get_client(pid)
-                            want_name = wv.dept_name_for(name)
-                            existing = next((d for d in cl.list_departments() if d["id"] != 1
-                                             and re.sub(r"[^a-z0-9]", "", d["name"].lower()) == re.sub(r"[^a-z0-9]", "", want_name.lower())), None)
-                            dept_id = existing["id"] if existing else cl.add_department(want_name)
-                            rec.update(wave_dept_id=dept_id, wave_dept_name=existing["name"] if existing else want_name)
-                            # merge anything already in that department into the phone book, then mirror
-                            pv = wv.merge_preview(cl.list_contacts(dn_for(book)), cl.list_external(dept_id))
-                            for c in pv["to_book"]:
-                                try:
-                                    cl.add_contact(dn_for(book), c)
-                                except Exception:
-                                    pass
-                            wv.sync(cl, dept_id, cl.list_contacts(dn_for(book)))
+                        if method == "dept":
+                            depts_now = cl.list_departments()
+                            by_nm = {d["name"].lower(): d for d in depts_now}
+                            made = []
+                            father = 1
+                            if two:
+                                par = by_nm.get(par_nm.lower())
+                                father = par["id"] if par else cl.add_department(par_nm, 3, 1)
+                                made += [] if par else [par_nm]
+                            leaf = by_nm.get(sub_nm.lower())
+                            leaf_id = leaf["id"] if leaf else cl.add_department(sub_nm, 3, father)
+                            made += [] if leaf else [sub_nm]
                             wanted = wv.parse_extensions(ext_text or "")
-                            if wanted:
-                                cl.move_users_to_department([u["user_id"] for u in cl.list_extension_users() if u["extension"] in wanted], dept_id)
+                            moved = [u["user_id"] for u in cl.list_extension_users() if u["extension"] in wanted]
+                            if moved:
+                                cl.move_users_to_department(moved, leaf_id)
                             _apply_if(pid, cl)
-                            info["title"] += f" Wave department: {rec['wave_dept_name']}" + (" (existing)" if existing else " (new)") + "."
+                            rec.update(wave_only=True, wave_dept_id=leaf_id, wave_dept_name=sub_nm if not leaf else leaf["name"],
+                                       **({"wave_parent_name": par_nm} if two else {}))
+                            info["title"] = (f"{name} is ready – department {(par_nm + ' → ') if two else ''}{rec['wave_dept_name']}"
+                                             + (f" (created: {', '.join(made)})" if made else " (existing)")
+                                             + (f", {len(moved)} extension(s) moved." if moved else "."))
+                        else:
+                            created = cl.ensure_phonebook(book)
+                            rec["phonebook"] = book
+                            info["title"] = ("Phone book created on the PBX" if created else "Existing phone book linked") + f" – {name} is ready."
+                            if stor and mk_wave:
+                                want_name = wv.dept_name_for(name)
+                                existing = next((d for d in cl.list_departments() if d["id"] != 1
+                                                 and re.sub(r"[^a-z0-9]", "", d["name"].lower()) == re.sub(r"[^a-z0-9]", "", want_name.lower())), None)
+                                dept_id = existing["id"] if existing else cl.add_department(want_name)
+                                rec.update(wave_dept_id=dept_id, wave_dept_name=existing["name"] if existing else want_name)
+                                pv = wv.merge_preview(cl.list_contacts(dn_for(book)), cl.list_external(dept_id))
+                                for c in pv["to_book"]:
+                                    try:
+                                        cl.add_contact(dn_for(book), c)
+                                    except Exception:
+                                        pass
+                                wv.sync(cl, dept_id, cl.list_contacts(dn_for(book)))
+                                wanted = wv.parse_extensions(ext_text or "")
+                                if wanted:
+                                    cl.move_users_to_department([u["user_id"] for u in cl.list_extension_users() if u["extension"] in wanted], dept_id)
+                                _apply_if(pid, cl)
+                                info["title"] += f" Wave department: {rec['wave_dept_name']}" + (" (existing)" if existing else " (new)") + "."
                         if stor:
                             save(lambda d: d["tenants"].update({login: rec}), f"Add customer {login}")
                         else:
                             info["snippet"] = (f'[tenants.{login}]\nname = {toml_str(rec["name"])}\npbx = "{pid}"\nbrand = "{new_brand}"\n'
                                                f'phonebook = "{book}"\npassword_hash = "{rec["password_hash"]}"')
                         st.session_state["once_new"] = info
+                        st.session_state["new_gen"] = st.session_state.get("new_gen", 0) + 1
+                        st.session_state["dept_gen"] = st.session_state.get("dept_gen", 0) + 1
                         _bump_status()
                         st.rerun()
                     except Exception as e:
                         st.error(f"Couldn't create the customer: {e}")
                 _once("once_new", _login_card)
 
+    # ---------------------------------------------------- departments
+    with tabs["Departments"]:
+        with st.container(key="card-depts"):
+            section_header("D", "Departments", "Every customer department on a PBX – check Wave visibility and bring them into the app")
+            online_ps = [p for p in ps if status[p][0]]
+            if not online_ps:
+                st.caption("No phone systems online.")
+            else:
+                dpid = st.selectbox("Phone system", online_ps, format_func=pbx_label, key="dept_pbx")
+                dclient = get_client(dpid)
+                ck = f"deptcache::{dpid}"
+                if st.button("↻ Re-read from the PBX", key="dept_reload") or ck not in st.session_state:
+                    try:
+                        st.session_state[ck] = {"depts": dclient.list_departments(), "users": dclient.list_extension_users(),
+                                                "ext": dclient.list_external()}
+                    except Exception as e:
+                        st.error(f"Couldn't read departments: {e}")
+                        st.session_state.pop(ck, None)
+                dc = st.session_state.get(ck)
+                if dc:
+                    norm = lambda x: re.sub(r"[^a-z0-9]", "", str(x).lower())
+                    mine = {s_: t_ for s_, t_ in ts.items() if tenant_pbx(s_) == dpid}
+                    by_dept = {int(t_["wave_dept_id"]): s_ for s_, t_ in mine.items() if t_.get("wave_dept_id")}
+                    by_book = {norm(t_.get("phonebook", s_)): s_ for s_, t_ in mine.items()}
+                    books = {norm(d_.split(",")[0][3:]): d_.split(",")[0][3:] for d_ in status[dpid][1] if d_ not in PROTECTED_DNS}
+                    rows, unlinked = [], []
+                    dm = {d_["id"]: d_ for d_ in dc["depts"]}
+                    kids = {}
+                    for d_ in dc["depts"]:
+                        kids.setdefault(d_["father_id"], []).append(d_["id"])
+                    def _sub(i):
+                        out = [i]
+                        for k_ in kids.get(i, []):
+                            out += _sub(k_)
+                        return out
+                    def _owner(i):
+                        """App customer linked to this department, one below it, or one above it."""
+                        for j in _sub(i):
+                            if j in by_dept:
+                                return by_dept[j]
+                        f_ = dm.get(i, {}).get("father_id")
+                        while f_ and f_ != 1:
+                            if f_ in by_dept:
+                                return by_dept[f_]
+                            f_ = dm.get(f_, {}).get("father_id")
+                        return None
+                    def _path(d_):
+                        return (dm[d_["father_id"]]["name"] + " → " if d_["father_id"] not in (0, 1) and d_["father_id"] in dm else "") + d_["name"]
+                    for d in sorted(dc["depts"], key=lambda x: (x["id"] != 1, _path(x).lower())):
+                        n_ext = sum(1 for u in dc["users"] if u["department_id"] == d["id"])
+                        n_w = sum(1 for w in dc["ext"] if int(w.get("department_id") or 0) == d["id"])
+                        who = (_owner(d["id"]) or by_book.get(norm(d["name"]))) if d["id"] != 1 else None
+                        if d["id"] == 1:
+                            vis = "All contacts" if d["policy_id"] == 1 else "Department & Sub-Department (= everyone below)"
+                            note = f"⚠ {n_ext} extension(s) here can see every customer" if n_ext else "✅ empty"
+                        else:
+                            vis = "✅ Own department only" if d["policy_id"] == 3 else ("⚠ All contacts" if d["policy_id"] == 1 else f"policy {d['policy_id']}")
+                            note = "⚠ can see other customers" if d["policy_id"] != 3 else ("empty" if not (n_ext or n_w) else "")
+                            if not who and not kids.get(d["id"]):
+                                unlinked.append(d)   # leaf departments only – a company dept comes in via its sub-department
+                        rows.append({"Department": _path(d) if d["id"] != 1 else d["name"], "Extensions": n_ext, "Wave contacts": n_w, "Visibility": vis,
+                                     "In the app": (ts[who].get("name", who) + (" (department)" if ts[who].get("wave_only") else " (old phone book)")) if who else "—",
+                                     "Old phone book": books.get(norm(d["name"]), "—"), "Check": note})
+                    show_df(pd.DataFrame(rows), height=min(620, 38 + 35 * len(rows)))
+                    st.caption(f"{len(dc['depts']) - 1} customer departments · {len(unlinked)} not in the app yet.")
+                    if unlinked and stor:
+                        st.markdown("**Bring departments into the app** – as department-method customers (a company department comes in "
+                                    "through its sub-department). Nothing on the PBX changes. "
+                                    "They're admin-managed (no login) until you press *Reset password* for them on the Customers tab.")
+                        allsel = st.checkbox(f"All {len(unlinked)} not in the app yet", key="dept_all")
+                        pick_ids = [d["id"] for d in unlinked] if allsel else st.multiselect(
+                            "Departments", [d["id"] for d in unlinked],
+                            format_func=lambda i: _path(next(d for d in unlinked if d["id"] == i)), key="dept_pick")
+                        if st.button(f"Bring {len(pick_ids)} into the app", type="primary", disabled=not pick_ids):
+                            taken = set(ts) | set(staff()) | {"admin", "pbx"}
+                            new = {}
+                            for i in pick_ids:
+                                d = next(x for x in unlinked if x["id"] == i)
+                                par_ = dm.get(d["father_id"]) if d["father_id"] not in (0, 1) else None
+                                cname = (par_ or d)["name"]
+                                base = slugify(cname) or f"dept{i}"
+                                slug_ = base
+                                n_ = 2
+                                while slug_ in taken or slug_ in new:
+                                    slug_, n_ = f"{base}{n_}", n_ + 1
+                                new[slug_] = {"name": cname.replace("_", " ").strip(), "pbx": dpid, "brand": "sycomms",
+                                              "wave_only": True, "wave_dept_id": d["id"], "wave_dept_name": d["name"],
+                                              **({"wave_parent_name": par_["name"]} if par_ else {}),
+                                              "admin_managed": True, "disabled": True,
+                                              "created": time.strftime("%Y-%m-%d"), "created_by": who_am}
+                            save(lambda dd: dd["tenants"].update(new), f"Bring {len(new)} departments into the app from {dpid}")
+                            st.session_state["dept_msg"] = f"Added {len(new)} customer(s): " + ", ".join(v["name"] for v in new.values())
+                            st.rerun()
+                    if st.session_state.get("dept_msg"):
+                        st.success(st.session_state.pop("dept_msg"))
+
     # ---------------------------------------------------- phone settings
     with tabs["Phone settings"]:
         with st.container(key="card-phones"):
-            section_header("03", "Phone settings", "What to put in each customer's phones so they only see their own book")
+            section_header("03", "Phone settings", "What to put in each customer's desk phones so they only see their own contacts")
             if not ts:
                 st.caption("Add a customer first.")
             else:
@@ -1336,16 +1655,27 @@ def admin_view():
                             with e1:
                                 new_web = st.text_input("New web login password", type="password", help="Leave blank to keep the current one")
                                 new_aa = st.toggle("Apply changes automatically after customers publish", value=bool(p.get("auto_apply", True)))
+                                tls_opts = ["StartTLS", "LDAP", "LDAPS"]
+                                new_tls = st.selectbox("Phones' LDAP encryption", tls_opts,
+                                                       index=tls_opts.index(p.get("ldap_tls") or "StartTLS") if (p.get("ldap_tls") or "StartTLS") in tls_opts else 0,
+                                                       help="StartTLS on port 389 is the tested standard. Old-method phone books default to LDAP.")
                             with e2:
                                 new_bind = st.text_input("New LDAP root password", type="password", help="Leave blank to keep the current one")
+                                new_skip = st.toggle("Don't check for extensions in the top-level department",
+                                                     value=bool(p.get("skip_root_check", False)),
+                                                     help="Turn on for a PBX with a single customer (e.g. your own in-house system)")
                                 new_show = st.toggle("Show LDAP password to customers", value=bool(p.get("show_ldap_password", False)),
-                                                     help="Only for a PBX with a single customer – this password can read and change every phone book on the PBX.")
+                                                     help="Only for a PBX with a single customer (e.g. in-house) – never on a shared PBX. Never shown to department-method customers.")
                             if new_show:
                                 st.warning("Customers on this PBX will see the master LDAP password. Only leave this on if it has one customer.")
+                            ok_list = p.get("root_ok") or []
+                            clear_ok = st.checkbox(f"Clear the 'ours' list ({', '.join(map(str, ok_list))})", value=False) if ok_list else False
                             if st.form_submit_button("Save settings"):
                                 def _edit(d, pid=pid):
                                     rec = d["pbx"][pid]
-                                    rec.update(auto_apply=new_aa, show_ldap_password=new_show)
+                                    rec.update(auto_apply=new_aa, show_ldap_password=new_show, skip_root_check=new_skip, ldap_tls=new_tls)
+                                    if clear_ok:
+                                        rec["root_ok"] = []
                                     if new_web:
                                         rec["password"] = new_web
                                     if new_bind:
