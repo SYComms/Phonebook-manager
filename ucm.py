@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "5.0 (health check)"
+VERSION = "5.1 (health fixes)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -295,6 +295,17 @@ class UCMClient:
             return None
         return {"yes": True, "no": False}.get(v)
 
+    def turn_off_wave_ldap(self) -> bool:
+        """Best effort: untick 'Display LDAP Contacts on Wave'. Verified by reading it back; False = do it by hand."""
+        for action in ("updateLdapSetting", "setLdapSetting"):
+            try:
+                self.call(action, wave_ldap="no")
+            except Exception:
+                continue
+            if self.wave_ldap_enabled() is False:
+                return True
+        return self.wave_ldap_enabled() is False
+
     def user_contact_settings(self, extension: str) -> dict:
         """Per-extension Contact Privileges: policy_id 0 = 'Same as Department Contact Privileges', else an override."""
         r = self.call("getUser", user_name=str(extension)).get("user_name") or {}
@@ -413,8 +424,14 @@ class MockUCM:
     def user_contact_settings(self, extension):
         return {"policy_id": 0, "in_contacts": True}
 
+    wave_ldap = False
+
     def wave_ldap_enabled(self):
-        return False
+        return self.wave_ldap
+
+    def turn_off_wave_ldap(self):
+        self.wave_ldap = False
+        return True
 
     def move_users_to_department(self, user_ids, dept_id):
         for x in self.ext_users:
