@@ -27,7 +27,8 @@ ALIASES = {
     "accountnumber": ["number", "phone", "phone number", "telephone", "telephone number", "tel", "office",
                       "office number", "main number", "landline", "account number", "accountnumber", "work", "work phone"],
     "calleridname": ["name", "full name", "contact", "contact name", "display name", "callerid name",
-                     "calleridname", "caller id name"],
+                     "calleridname", "caller id name", "client", "client name", "customer", "customer name",
+                     "contact person", "person", "who", "label", "description", "site", "site name"],
     "firstname": ["first name", "firstname", "forename", "given name"],
     "lastname": ["last name", "lastname", "surname", "family name"],
     "department": ["company", "company name", "organisation", "organization", "business", "department"],
@@ -98,6 +99,88 @@ def map_columns(df: pd.DataFrame) -> tuple[dict, list[str]]:
                 break
     unused = [c for c in df.columns if c not in used]
     return mapping, unused
+
+
+def _looks_like_numbers(values) -> float:
+    vals = [str(v).strip() for v in values if str(v).strip() and str(v).strip().lower() != "nan"]
+    if not vals:
+        return 0.0
+    return sum(1 for v in vals if len(re.sub(r"\D", "", v)) >= 6 and len(re.sub(r"[\d\s+()\-.]", "", v)) <= 2) / len(vals)
+
+
+def _looks_like_emails(values) -> float:
+    vals = [str(v).strip() for v in values if str(v).strip()]
+    return sum(1 for v in vals if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", v)) / len(vals) if vals else 0.0
+
+
+def suggest_mapping(df: pd.DataFrame) -> tuple[dict, dict]:
+    """Like map_columns, then guesses unmatched columns from their contents.
+    Returns ({ucm_field: source_column}, {source_column: reason we guessed})."""
+    mapping, unused = map_columns(df)
+    guessed = {}
+    for col in unused:
+        vals = df[col].head(200).tolist()
+        filled = [v for v in vals if str(v).strip()]
+        if not filled:
+            continue
+        if _looks_like_emails(filled) > 0.6 and "email" not in mapping:
+            mapping["email"], guessed[col] = col, "looks like email addresses"
+        elif _looks_like_numbers(filled) > 0.6:
+            for f in ("accountnumber", "mobilenumber", "homenumber"):
+                if f not in mapping:
+                    mapping[f], guessed[col] = col, "looks like phone numbers"
+                    break
+        elif "calleridname" not in mapping and not {"firstname", "lastname"} & set(mapping):
+            mapping["calleridname"], guessed[col] = col, "looks like names"
+        elif "department" not in mapping and _key(col) in ("organisation name", "firm", "account", "account name", "trading name"):
+            mapping["department"], guessed[col] = col, "looks like company names"
+    return mapping, guessed
+
+
+def sanity_check(df: pd.DataFrame, mapping: dict) -> list[tuple[str, str]]:
+    """Plain-English warnings about the file before it's checked. [(level, message)] level = error|warning|info."""
+    out = []
+    used = set(mapping.values())
+    if "accountnumber" not in mapping and "mobilenumber" not in mapping and "homenumber" not in mapping:
+        out.append(("error", "No column is set as a phone number – pick one below."))
+    if "calleridname" not in mapping and not {"firstname", "lastname", "department"} & set(mapping):
+        out.append(("warning", "No column is set as the name – your contacts would show as bare numbers on the phones."))
+    for col in df.columns:
+        if col in used:
+            continue
+        filled = [v for v in df[col].head(200).tolist() if str(v).strip()]
+        if filled:
+            out.append(("warning", f"Column “{col}” has data ({len(filled)} filled rows) but is being ignored – set it below if it's needed."))
+    for f, col in mapping.items():
+        filled = [v for v in df[col].head(200).tolist() if str(v).strip()]
+        if not filled:
+            continue
+        if f in NUMBER_FIELDS and _looks_like_numbers(filled) < 0.5:
+            out.append(("warning", f"“{col}” is set as {DISPLAY[f]} but most of it doesn't look like phone numbers."))
+        if f in ("calleridname", "department", "firstname", "lastname") and _looks_like_numbers(filled) > 0.6:
+            out.append(("warning", f"“{col}” is set as {DISPLAY[f]} but it looks like phone numbers."))
+    num_col = mapping.get("accountnumber")
+    if num_col:
+        raw = [str(v).strip() for v in df[num_col] if str(v).strip()]
+        fixed = sum(1 for v in raw if re.fullmatch(r"[1-9]\d{9}(\.0)?", re.sub(r"\s", "", v)))
+        if fixed:
+            out.append(("info", f"{fixed} number(s) had lost their leading 0 (Excel does this) – we'll put it back."))
+    if any(_looks_like_numbers([c]) == 1.0 for c in df.columns):
+        out.append(("warning", "Your first row looks like a contact, not column headings – add a heading row (e.g. Name, Number) "
+                               "or the first contact will be lost."))
+    name_col = mapping.get("calleridname")
+    num_cols = [mapping[f] for f in ("accountnumber", "mobilenumber", "homenumber") if f in mapping]
+    if name_col and num_cols:
+        has_num = lambda r: any(str(r[c]).strip() for c in num_cols)
+        blank = sum(1 for _, r in df.iterrows() if has_num(r) and not str(r[name_col]).strip())
+        if blank:
+            out.append(("info", f"{blank} row(s) have a number but no name – they'll be added as number only."))
+        stuck = [str(r[name_col]).strip() for _, r in df.iterrows()
+                 if not has_num(r) and re.search(r"\d[\d\s]{8,}\d", str(r[name_col]))]
+        if stuck:
+            out.append(("warning", f"{len(stuck)} row(s) have the phone number typed into the name and no number, so they'll be "
+                                   "skipped – e.g. " + ", ".join(f"“{x}”" for x in stuck[:3]) + ". Fix them in your file first."))
+    return out
 
 
 def normalise(df: pd.DataFrame, mapping: dict) -> tuple[list[dict], list[dict]]:
