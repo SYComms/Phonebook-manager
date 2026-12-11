@@ -355,12 +355,18 @@ def get_client(pid):
     url = _url(p)
     endpoint = p.get("endpoint") or (url.rstrip("/") + "/ucm/cgi" if url else None)
     # Cache keyed on the settings, so changing Secrets always builds a fresh connection
-    return _make_client(pid, bool(p.get("mock", False)), url, p.get("username", ""), p.get("password", ""),
-                        endpoint, p.get("mode", "cgi"), bool(p.get("verify_tls", False)), VERSION)
+    args = (pid, bool(p.get("mock", False)), url, p.get("username", ""), p.get("password", ""),
+            endpoint, p.get("mode", "cgi"), bool(p.get("verify_tls", False)), VERSION)
+    client = _make_client(*args)
+    # Belt and braces: a connection cached by an older version of the app lacks newer functions – rebuild it
+    if not all(hasattr(client, f) for f in ("wave_ldap_enabled", "user_contact_settings", "list_departments")):
+        _make_client.clear()
+        client = _make_client(*args)
+    return client
 
 
 @st.cache_resource(show_spinner=False)
-def _make_client(pid, mock, url, username, password, endpoint, mode, verify_tls, _version):
+def _make_client(pid, mock, url, username, password, endpoint, mode, verify_tls, version):
     if mock:
         m = MockUCM()
         # demo data so the app has something to show
