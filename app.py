@@ -610,19 +610,53 @@ def tenant_view(slug: str, as_admin=False):
             if up is not None:
                 try:
                     raw = pb.read_upload(up)
-                    mapping, unused = pb.map_columns(raw)
-                    if "accountnumber" not in mapping and "mobilenumber" not in mapping:
-                        st.error("We couldn't find a phone number column. Please use the template's column names (Name, Company, Number, Mobile…).")
-                    else:
-                        found = ", ".join(pb.DISPLAY[f] + (f" ← “{mapping[f]}”" if pb.DISPLAY[f] != mapping[f] else "") for f in mapping)
-                        st.caption(f"Columns found: {found}" + (f" · Ignored: {', '.join(map(str, unused))}" if unused else ""))
-                        if st.button("Check my file", type="primary", key="check_file"):
-                            good, problems = pb.normalise(raw, mapping)
-                            st.session_state[f"pending::{slug}"] = {
-                                "contacts": good, "problems": problems, "replace": mode.startswith("Replace"),
-                                "source": f"file “{up.name}”"}
-                            st.session_state.pop(f"result::{slug}", None)
-                            st.rerun()
+                    auto, guessed = pb.suggest_mapping(raw)
+                    fkey = f"{slug}::{up.name}::{up.size}"
+                    targets = ["", "calleridname", "department", "accountnumber", "mobilenumber", "homenumber",
+                               "email", "position", "firstname", "lastname", "fax"]
+                    by_col = {v: k for k, v in auto.items()}
+                    render_html('<div class="pe-section" style="margin-top:6px"><div class="badge">✓</div><div>'
+                                '<div class="t">Match your columns</div><div class="s">Check each column of your file goes to the '
+                                'right place – change any that are wrong</div></div></div>')
+                    for col, why in guessed.items():
+                        st.info(f"We think “{col}” is **{pb.DISPLAY[by_col[col]]}** ({why}) – change it below if not.")
+                    mapping = {}
+                    cols = list(raw.columns)
+                    for i in range(0, len(cols), 3):
+                        row = st.columns(3)
+                        for j, col in enumerate(cols[i:i + 3]):
+                            with row[j]:
+                                sample = ", ".join(str(v) for v in raw[col].head(3).tolist() if str(v).strip())[:60]
+                                pick = st.selectbox(f"“{col}”", targets, index=targets.index(by_col.get(col, "")),
+                                                    format_func=lambda k: "— don't import —" if not k else pb.DISPLAY[k],
+                                                    key=f"map::{fkey}::{col}", help=f"e.g. {sample}" if sample else "Empty column")
+                                if pick:
+                                    if pick in mapping:
+                                        st.caption(f"⚠ {pb.DISPLAY[pick]} is already set from “{mapping[pick]}” – only one column can be used.")
+                                    else:
+                                        mapping[pick] = col
+                    checks = pb.sanity_check(raw, mapping)
+                    for level, msg in checks:
+                        {"error": st.error, "warning": st.warning, "info": st.caption}[level](msg)
+                    if mapping:
+                        prev, _ = pb.normalise(raw.head(6), mapping)
+                        if prev:
+                            st.caption("How your first few contacts will look:")
+                            show_df(pb.to_display(prev, [f for f in ["calleridname", "department", "accountnumber", "mobilenumber",
+                                                                      "homenumber", "email", "position"] if f in mapping
+                                                         or (f == "calleridname")]))
+                    has_err = any(l == "error" for l, _ in checks)
+                    warns = [m for l, m in checks if l == "warning"]
+                    ok = True
+                    if warns and not has_err:
+                        ok = st.checkbox("I've checked the warnings above – carry on", key=f"mapok::{fkey}")
+                    if st.button("Check my file", type="primary", key="check_file", disabled=has_err or not ok):
+                        good, problems = pb.normalise(raw, mapping)
+                        st.session_state[f"pending::{slug}"] = {
+                            "contacts": good, "problems": problems, "replace": mode.startswith("Replace"),
+                            "source": f"file “{up.name}”"}
+                        st.session_state.pop(f"result::{slug}", None)
+                        st.rerun()
                 except Exception as e:
                     st.error(f"Couldn't read that file: {e}")
         with tab_edit:
