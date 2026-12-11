@@ -1395,10 +1395,25 @@ def wave_tab(ps, status, ts):
                 else:
                     d = dm.get(u["department_id"])
                     pol = d["policy_id"] if d else 0
+                    try:
+                        us = client.user_contact_settings(x)
+                    except Exception:
+                        us = {"policy_id": 0, "in_contacts": u.get("in_contacts", True)}
+                    u = {**u, "in_contacts": us["in_contacts"]}
+                    own = us["policy_id"]
+                    if own:
+                        st.caption(f"This extension has its own Contact View Privileges (**{POLICY_NAMES.get(own, f'policy {own}')}**) "
+                                   "instead of 'Same as Department' – that's what's used below.")
+                        pol = own
+                    if not u.get("in_contacts", True):
+                        st.error(f"⚠ Extension {x} isn't synced to contacts. Wave can ignore its department and show it every "
+                                 "customer's contacts, whatever the checks below say. Fix: edit the extension on the PBX, switch on "
+                                 "its sync-to-contacts option, give it a display name, save and Apply Changes – then clear Wave's "
+                                 "data on the phone and log in again.")
                     if not d:
                         st.warning("Its department couldn't be found.")
                     else:
-                        if pol == 1 or d["id"] == 1 and pol != 3:
+                        if pol == 1 or (d["id"] == 1 and pol != 3):
                             vis = [dd["id"] for dd in depts]
                         elif pol == 3:
                             vis = subtree(d["id"])
@@ -1409,7 +1424,7 @@ def wave_tab(ps, status, ts):
                         others = [i for i in vis if i not in mine and i != 1]
                         n_vis = sum(1 for w in ext if int(w.get("department_id") or 0) in vis)
                         st.markdown(f"**{x} {u.get('name', '')}** is in **{path(d['id']) if d['id'] != 1 else 'the top level (Enterprise)'}** · "
-                                    f"Contact Privileges: **{POLICY_NAMES.get(pol, f'policy {pol}')}** · "
+                                    f"Contact Privileges: **{POLICY_NAMES.get(pol, f'policy {pol}')}**{' (extension override)' if own else ''} · "
                                     f"can see **{n_vis}** Company Contacts in {len(vis)} department(s).")
                         if others:
                             leak = {}
@@ -1909,6 +1924,7 @@ def admin_view():
                         return (dm[d_["father_id"]]["name"] + " → " if d_["father_id"] not in (0, 1) and d_["father_id"] in dm else "") + d_["name"]
                     for d in sorted(dc["depts"], key=lambda x: (x["id"] != 1, _path(x).lower())):
                         n_ext = sum(1 for u in dc["users"] if u["department_id"] == d["id"])
+                        off = [u["extension"] for u in dc["users"] if u["department_id"] == d["id"] and not u.get("in_contacts", True)]
                         n_w = sum(1 for w in dc["ext"] if int(w.get("department_id") or 0) == d["id"])
                         who = (_owner(d["id"]) or by_book.get(norm(d["name"]))) if d["id"] != 1 else None
                         if d["id"] == 1:
@@ -1919,11 +1935,19 @@ def admin_view():
                             note = "⚠ can see other customers" if d["policy_id"] != 3 else ("empty" if not (n_ext or n_w) else "")
                             if not who and not kids.get(d["id"]):
                                 unlinked.append(d)   # leaf departments only – a company dept comes in via its sub-department
+                        if off:
+                            note = ((note + " · ") if note else "") + f"⚠ not synced to contacts: {', '.join(sorted(off))}"
                         rows.append({"Department": _path(d) if d["id"] != 1 else d["name"], "Extensions": n_ext, "Wave contacts": n_w, "Visibility": vis,
                                      "In the app": (ts[who].get("name", who) + (" (department)" if ts[who].get("wave_only") else " (old phone book)")) if who else "—",
                                      "Old phone book": books.get(norm(d["name"]), "—"), "Check": note})
                     show_df(pd.DataFrame(rows), height=min(620, 38 + 35 * len(rows)))
                     st.caption(f"{len(dc['depts']) - 1} customer departments · {len(unlinked)} not in the app yet.")
+                    off_all = sorted(u["extension"] for u in dc["users"] if not u.get("in_contacts", True))
+                    if off_all:
+                        st.warning(f"**{len(off_all)} extension(s) aren't synced to contacts:** {', '.join(off_all)}. Wave can ignore "
+                                   "their department and show them every customer's contacts. Fix: edit the extension on the PBX, "
+                                   "switch on its sync-to-contacts option, give it a display name, save and Apply Changes – then clear "
+                                   "Wave's data on the phone and log in again.")
                     if unlinked and stor:
                         st.markdown("**Bring departments into the app** – as department-method customers (a company department comes in "
                                     "through its sub-department). Nothing on the PBX changes. "
