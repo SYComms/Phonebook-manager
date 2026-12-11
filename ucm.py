@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "4.9 (extension privileges)"
+VERSION = "5.0 (health check)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -287,6 +287,14 @@ class UCMClient:
                  # 'sync to contacts' on the extension – off means Wave ignores its department and may show everyone
                  "in_contacts": str(r.get("enable_contact", 1)) not in ("0", "no", "false")} for r in rows]
 
+    def wave_ldap_enabled(self):
+        """'Display LDAP Contacts on Wave' (LDAP Server → LDAP Phonebook → LDAP Settings). True/False, None if unknown."""
+        try:
+            v = str(self.call("getLdapSetting").get("wave_ldap", "")).lower()
+        except Exception:
+            return None
+        return {"yes": True, "no": False}.get(v)
+
     def user_contact_settings(self, extension: str) -> dict:
         """Per-extension Contact Privileges: policy_id 0 = 'Same as Department Contact Privileges', else an override."""
         r = self.call("getUser", user_name=str(extension)).get("user_name") or {}
@@ -404,6 +412,9 @@ class MockUCM:
 
     def user_contact_settings(self, extension):
         return {"policy_id": 0, "in_contacts": True}
+
+    def wave_ldap_enabled(self):
+        return False
 
     def move_users_to_department(self, user_ids, dept_id):
         for x in self.ext_users:
