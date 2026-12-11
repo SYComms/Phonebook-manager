@@ -1543,6 +1543,175 @@ def _stretch():
     return {"use_container_width": True}
 
 
+
+# ============================================================ health check (all PBXs)
+SEV = {"red": "🔴 Fix now", "amber": "🟠 Check", "info": "🔵 Info"}
+
+
+def health_check(pid, p, ts, deep=False, progress=None):
+    """Runs every contact-separation check we know about on one PBX. Returns a list of issue dicts."""
+    name = p.get("name", pid)
+    out = []
+
+    def add(sev, area, item, problem, fix):
+        out.append({"Severity": SEV[sev], "Phone system": name, "Area": area, "Item": item, "Problem": problem, "Fix": fix, "_s": sev})
+
+    client = get_client(pid)
+    try:
+        depts = client.list_departments()
+        users = client.list_extension_users()
+        ext = client.list_external()
+    except Exception as e:
+        add("red", "Connection", "—", f"Couldn't read this PBX: {e}", "Check it's online and the login in Phone systems is right.")
+        return out
+    dm, subtree, path, company = _dept_tools(depts)
+
+    wl = client.wave_ldap_enabled()
+    if wl:
+        add("red", "Wave", "Display LDAP Contacts on Wave", "ON – every Wave user can see every customer's contacts",
+            "System Settings → LDAP Server → LDAP Phonebook → LDAP Settings: untick, OK, Apply Changes. Then clear Wave data on phones.")
+    elif wl is None:
+        add("amber", "Wave", "Display LDAP Contacts on Wave", "Couldn't read this setting",
+            "Check it by hand: System Settings → LDAP Server → LDAP Phonebook → LDAP Settings – must be unticked.")
+
+    for d in depts:
+        if d["id"] == 1:
+            continue
+        if d["policy_id"] != 3:
+            add("red", "Department", path(d["id"]), f"Contact Privileges is '{POLICY_NAMES.get(d['policy_id'], d['policy_id'])}' – can see other customers",
+                "Department Management → edit → Contact Privileges: Department & Sub-Department Contacts.")
+        if d["name"] != d["name"].strip():
+            add("amber", "Department", repr(d["name"]), "Name starts or ends with a space – desk-phone department filters won't match",
+                "Department Management → edit → remove the space.")
+    seen = {}
+    for d in depts:
+        if d["id"] != 1:
+            seen.setdefault(d["name"].strip().lower(), []).append(d)
+    for k, ds in seen.items():
+        if len(ds) > 1:
+            add("amber", "Department", ds[0]["name"].strip(), f"{len(ds)} departments share this name – ambiguous for filters and imports",
+                "Rename so each department name is unique.")
+
+    allowed = {str(x) for x in (p.get("root_ok") or [])}
+    for u in users:
+        if u["department_id"] == 1 and u["extension"] not in allowed and not p.get("skip_root_check"):
+            add("red", "Extension", f"{u['extension']} {u['name']}".strip(), "In the top level (Enterprise) – sees every customer",
+                "Move it into its customer's department, or mark it as ours on the admin home page.")
+        if not u.get("in_contacts", True):
+            add("red", "Extension", f"{u['extension']} {u['name']}".strip(), "Sync Contact is off – Wave can ignore its department",
+                "Extensions → edit → tick Sync Contact, add a display name, save, Apply Changes; clear Wave data on the phone.")
+        if not u["name"].strip():
+            add("amber", "Extension", u["extension"], "No display name", "Extensions → edit → First Name.")
+    if deep:
+        cust = [u for u in users if u["department_id"] != 1]
+        for i, u in enumerate(cust):
+            if progress:
+                progress(i / max(1, len(cust)), f"{name}: checking extension {u['extension']}")
+            try:
+                us = client.user_contact_settings(u["extension"])
+            except Exception:
+                continue
+            if us["policy_id"] == 1:
+                add("red", "Extension", f"{u['extension']} {u['name']}".strip(), "Own Contact View Privileges set to All Contacts – sees every customer",
+                    "Extensions → edit → Contact Privileges: tick Same as Department, or choose Department & Sub-Department Contacts.")
+
+    # the same number held by two different customers
+    by_num = {}
+    for w in ext:
+        n = pb.clean_number(w.get("phone_number"))
+        if len(n) >= 6:
+            by_num.setdefault(n, set()).add(company(int(w.get("department_id") or 0)))
+    shared = {n: c for n, c in by_num.items() if len(c) > 1}
+    if shared:
+        sample = ", ".join(f"{n} ({' / '.join(sorted(path(i) for i in c))})" for n, c in list(shared.items())[:5])
+        add("info", "Contacts", f"{len(shared)} number(s)", f"Held by more than one customer, e.g. {sample}",
+            "Usually fine (shared suppliers). Check any that look like one customer's data in another's list – Wave & contacts → Find a contact.")
+
+    # app records vs PBX
+    dmap_ids = {d["id"] for d in depts}
+    books = set(status_books(pid))
+    for s_, t_ in ts.items():
+        if tenant_pbx(s_) != pid:
+            continue
+        if t_.get("wave_dept_id") and int(t_["wave_dept_id"]) not in dmap_ids:
+            add("amber", "App", t_.get("name", s_), "Linked department no longer exists on the PBX",
+                "Customers → pick them → Wave contacts → link to the right department.")
+        if not t_.get("wave_only") and books and dn_for(t_.get("phonebook", s_)).lower() not in {b.lower() for b in books}:
+            add("amber", "App", t_.get("name", s_), "Their desk-phone phone book is missing on the PBX",
+                "Customers → pick them → check, or recreate by publishing their contacts.")
+    linked = {int(t_["wave_dept_id"]) for s_, t_ in ts.items() if tenant_pbx(s_) == pid and t_.get("wave_dept_id")}
+    leaves = [d for d in depts if d["id"] != 1 and not any(x["father_id"] == d["id"] for x in depts)]
+    unl = [d for d in leaves if d["id"] not in linked and not any(a in linked for a in subtree(company(d["id"])))]
+    if unl:
+        add("info", "App", f"{len(unl)} department(s)", "Not in the app yet: " + ", ".join(path(d["id"]) for d in unl[:8]) + (" …" if len(unl) > 8 else ""),
+            "Departments tab → Bring into the app (optional – lets you manage and audit them).")
+    if progress:
+        progress(1.0, f"{name}: done")
+    return out
+
+
+def status_books(pid):
+    try:
+        return list(pbx_status(pid)[1])
+    except Exception:
+        return []
+
+
+def health_tab(ps, status, ts):
+    with st.container(key="card-health"):
+        section_header("H", "Health check", "Runs every contact-separation check on all phone systems and lists anything to fix")
+        st.caption("Read-only – nothing on any PBX is changed. Checks: Display LDAP Contacts on Wave · department privileges · "
+                   "extensions in the top level · Sync Contact · missing names · duplicate/space-padded department names · "
+                   "numbers held by two customers · app records vs the PBX. The deep check also reads every extension's own "
+                   "Contact Privileges (slower: one request per extension).")
+        a, b, c = columns([2, 1.2, 1.2])
+        with a:
+            pick = st.multiselect("Phone systems", list(ps), default=list(ps), format_func=pbx_label, key="hc_pbx")
+        with b:
+            deep = st.toggle("Deep check (extension privileges)", value=True, key="hc_deep")
+        with c:
+            go = st.button("Run health check", type="primary", disabled=not pick, key="hc_go", **FULL_WIDTH)
+        if go:
+            issues, bar = [], st.progress(0.0, "Starting…")
+            for i, pid in enumerate(pick):
+                def prog(f, msg, i=i):
+                    bar.progress(min(1.0, (i + f) / len(pick)), msg)
+                if not status[pid][0]:
+                    issues.append({"Severity": SEV["red"], "Phone system": ps[pid].get("name", pid), "Area": "Connection", "Item": "—",
+                                   "Problem": "Offline or login failing", "Fix": "Phone systems → Test & save.", "_s": "red"})
+                    continue
+                issues += health_check(pid, ps[pid], ts, deep=deep, progress=prog)
+            bar.empty()
+            st.session_state["hc_result"] = {"at": time.strftime("%d %b %Y %H:%M"), "issues": issues, "pbx": pick}
+        res = st.session_state.get("hc_result")
+        if not res:
+            return
+        iss = res["issues"]
+        red = sum(1 for x in iss if x["_s"] == "red")
+        amb = sum(1 for x in iss if x["_s"] == "amber")
+        k1, k2, k3, k4 = st.columns(4)
+        for col, lab, val in ((k1, "Systems checked", len(res["pbx"])), (k2, "Fix now", red), (k3, "Check", amb),
+                              (k4, "Info", sum(1 for x in iss if x["_s"] == "info"))):
+            col.markdown(f'<div class="pe-kpi"><div class="l">{lab}</div><div class="v">{val}</div></div>', unsafe_allow_html=True)
+        st.caption(f"Run at {res['at']}.")
+        if not red and not amb:
+            st.success("All clear – no separation problems found on the systems checked.")
+        summary = []
+        for pid in res["pbx"]:
+            nm = ps.get(pid, {}).get("name", pid)
+            mine = [x for x in iss if x["Phone system"] == nm]
+            summary.append({"Phone system": nm, "🔴 Fix now": sum(1 for x in mine if x["_s"] == "red"),
+                            "🟠 Check": sum(1 for x in mine if x["_s"] == "amber"), "🔵 Info": sum(1 for x in mine if x["_s"] == "info"),
+                            "Result": "✅ Clear" if not any(x["_s"] in ("red", "amber") for x in mine) else "⚠ Issues"})
+        show_df(pd.DataFrame(summary))
+        if iss:
+            order = {"red": 0, "amber": 1, "info": 2}
+            df = pd.DataFrame(sorted(iss, key=lambda x: (order[x["_s"]], x["Phone system"], x["Area"]))).drop(columns=["_s"])
+            show_df(df, height=min(700, 38 + 35 * len(df)))
+            st.download_button("Download as CSV (for the audit record)", df.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"health-check-{time.strftime('%Y-%m-%d')}.csv", mime="text/csv")
+
+
 def admin_view():
     hero_slot = st.empty()
     ts, ps = tenants(), pbxs()
@@ -1606,7 +1775,7 @@ def admin_view():
                                 root_ok=sorted(set(d["pbx"][pid].get("root_ok") or []) | set(keep))), f"Allow top-level extensions on {pid}")
                             st.rerun()
 
-    names = ["Customers", "Add customer", "Departments", "Wave & contacts", "Phone settings", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
+    names = ["Customers", "Health check", "Add customer", "Departments", "Wave & contacts", "Phone settings", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
     tabs = dict(zip(names, st.tabs(names)))
 
     # ---------------------------------------------------- customers
@@ -1981,6 +2150,9 @@ def admin_view():
 
     with tabs["Wave & contacts"]:
         wave_tab(ps, status, ts)
+
+    with tabs["Health check"]:
+        health_tab(ps, status, ts)
 
     # ---------------------------------------------------- phone settings
     with tabs["Phone settings"]:
