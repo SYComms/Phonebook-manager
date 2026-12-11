@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "4.7 (column check)"
+VERSION = "4.9 (extension privileges)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
@@ -283,7 +283,15 @@ class UCMClient:
         rows = self.call("listExternalCloudUsers").get("local_users") or []
         return [{"user_id": int(r.get("user_id") or 0), "extension": str(r.get("user_name") or ""),
                  "department_id": int(r.get("department_id") or 0),
-                 "name": " ".join(x for x in (r.get("first_name"), r.get("last_name")) if x)} for r in rows]
+                 "name": " ".join(x for x in (r.get("first_name"), r.get("last_name")) if x),
+                 # 'sync to contacts' on the extension – off means Wave ignores its department and may show everyone
+                 "in_contacts": str(r.get("enable_contact", 1)) not in ("0", "no", "false")} for r in rows]
+
+    def user_contact_settings(self, extension: str) -> dict:
+        """Per-extension Contact Privileges: policy_id 0 = 'Same as Department Contact Privileges', else an override."""
+        r = self.call("getUser", user_name=str(extension)).get("user_name") or {}
+        return {"policy_id": int(r.get("policy_id") or 0),
+                "in_contacts": str(r.get("enable_contact", 1)) not in ("0", "no", "false")}
 
     def move_users_to_department(self, user_ids: list[int], dept_id: int):
         if user_ids:
@@ -393,6 +401,9 @@ class MockUCM:
 
     def list_extension_users(self):
         return [dict(x) for x in self.ext_users]
+
+    def user_contact_settings(self, extension):
+        return {"policy_id": 0, "in_contacts": True}
 
     def move_users_to_department(self, user_ids, dept_id):
         for x in self.ext_users:
