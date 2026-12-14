@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import html as html_lib
 import inspect
+import json
 import re
 import secrets as pysecrets
 import string
@@ -738,6 +739,11 @@ def tenant_view(slug: str, as_admin=False):
             if go:
                 res = (publish_wave_only(client, wdept, contacts, changes, auto_apply(pid)) if wave_only
                        else publish(client, dn, changes, auto_apply(pid), t.get("wave_dept_id")))
+                if t.get("xml_on"):
+                    try:
+                        write_phone_file(slug)
+                    except Exception as e:
+                        res["errors"].append({"Contact": "Desk phones", "Number": "-", "Action": "file", "Error": str(e)[:160]})
                 st.session_state[f"result::{slug}"] = res
                 st.session_state.pop(f"pending::{slug}", None)
                 st.session_state.pop(f"contacts::{id(client)}::wave{wdept}" if wave_only else f"contacts::{id(client)}::{dn}", None)
@@ -1122,7 +1128,12 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
     def as_text(rows):
         return "\n".join(f"{k}: {pw_copy if k in ('LDAP Password', 'Password') else v}" for k, v in rows)
 
-    ty, tg, td = st.tabs(["Yealink", "Grandstream GRP26", "Grandstream DP750 / DP752 (DECT)"])
+    names_ = ["Yealink", "Grandstream GRP26", "Grandstream DP750 / DP752 (DECT)"] + (["Grandstream download (XML)"] if admin else [])
+    tabs_ = st.tabs(names_)
+    ty, tg, td = tabs_[:3]
+    if admin:
+        with tabs_[3]:
+            phone_download_panel(slug, key)
     with ty:
         st.caption("On the phone's web page: **Directory → LDAP**. Fill in these fields, leave anything else as it is, press Confirm.")
         settings_table(yealink)
@@ -1168,6 +1179,134 @@ def phone_setup_panel(slug: str, admin: bool, key: str):
     else:
         render_html(f'<div class="pe-note">Searching on the phone: Directory → <b>{esc(label)}</b> → type part of a name, '
                     'company or number. Incoming calls from numbers in your phone book show the contact\'s name.</div>')
+
+
+
+# ============================================================ desk-phone XML phone books (download)
+def phone_files_url() -> str:
+    try:
+        return str((store_data()[0] or {}).get("phones", {}).get("url", "")).strip().rstrip("/")
+    except Exception:
+        return ""
+
+
+def _phone_host(url: str) -> str:
+    return re.sub(r"^https?://", "", url or "").rstrip("/")
+
+
+def tenant_contacts(slug: str) -> list[dict]:
+    """The customer's current contact list, straight from the PBX (department or phone book)."""
+    t = tenants().get(slug, {})
+    client = get_client(tenant_pbx(slug))
+    if t.get("wave_only") and t.get("wave_dept_id"):
+        seen, out = set(), []
+        for w in client.list_external(int(t["wave_dept_id"])):
+            c = wv.from_wave(w)
+            if c["accountnumber"] and c["accountnumber"] not in seen:
+                seen.add(c["accountnumber"])
+                out.append(c)
+        return out
+    return client.list_contacts(dn_for(t.get("phonebook", slug)))
+
+
+def write_phone_file(slug: str, contacts=None) -> int | None:
+    """Rewrite phones/<slug>.xml if this customer has desk-phone downloads on. Returns the contact count."""
+    t = tenants().get(slug, {})
+    stor = get_store()
+    if not (stor and t.get("xml_on")):
+        return None
+    contacts = tenant_contacts(slug) if contacts is None else contacts
+    xml = pb.to_grandstream_xml(contacts, group=t.get("name", slug))
+    stor.put_file(f"phones/{slug}.xml", xml, f"Desk-phone phone book for {slug}")
+    return xml.count("<Contact>")
+
+
+def set_phone_login(slug: str, on: bool) -> str | None:
+    """Create (or replace) / remove the customer's desk-phone download login. Returns the new password."""
+    stor = get_store()
+    raw = stor.get_file("phones/index.json")
+    idx = json.loads(raw) if raw else {}
+    pw = None
+    if on:
+        pw = generate_password(16)
+        idx[slug] = {"h": hashlib.sha256(f"{slug}:{pw}".encode()).hexdigest(), "since": time.strftime("%Y-%m-%d")}
+        enc = stor.crypto.enc(pw)
+        save(lambda d: d["tenants"][slug].update(xml_on=True, xml_pw=enc), f"Desk-phone download login for {slug}")
+    else:
+        idx.pop(slug, None)
+        save(lambda d: [d["tenants"][slug].pop(k, None) for k in ("xml_on", "xml_pw")], f"Desk-phone downloads off for {slug}")
+        stor.delete_file(f"phones/{slug}.xml", f"Remove desk-phone phone book for {slug}")
+    stor.put_file("phones/index.json", json.dumps(idx, indent=2, sort_keys=True), f"Desk-phone logins ({slug})")
+    return pw
+
+
+def phone_download_panel(slug: str, key: str):
+    """Admin: settings for the phone's 'Phonebook XML Download' – each customer gets their own login."""
+    t = tenants().get(slug, {})
+    stor = get_store()
+    base = phone_files_url()
+    st.caption("Instead of LDAP, the phone downloads this customer's own phone book file every 2 hours, using a login that "
+               "only works for this customer – no master LDAP password on the phone.")
+    if not stor:
+        st.warning("Needs the data store.")
+        return
+    if not base:
+        st.info("Set up the download service once (see **How to → Desk-phone downloads**), then paste its address here.")
+        u = st.text_input("Download service address", placeholder="https://phonebook.sycomms.workers.dev", key=f"pfu::{key}")
+        if st.button("Save address", key=f"pfus::{key}", disabled=not u.strip().startswith("https://")):
+            save(lambda d: d.setdefault("phones", {}).update(url=u.strip().rstrip("/")), "Desk-phone download service address")
+            st.rerun()
+        return
+    if t.get("_src") != "store":
+        st.caption("This customer is set in Secrets – move them to the data store to use downloads.")
+        return
+    if not t.get("xml_on"):
+        if st.button("Turn on desk-phone downloads for this customer", type="primary", key=f"pfon::{key}"):
+            try:
+                with st.spinner("Creating their login and phone book file…"):
+                    set_phone_login(slug, True)
+                    n = write_phone_file(slug)
+                st.session_state[f"pfmsg::{slug}"] = f"Done – {n} contacts in their phone book file."
+            except Exception as e:
+                st.session_state[f"pfmsg::{slug}"] = f"Login created, but the phone book file couldn't be written yet: {e}"
+            st.rerun()
+        return
+    if st.session_state.get(f"pfmsg::{slug}"):
+        st.success(st.session_state.pop(f"pfmsg::{slug}"))
+    try:
+        pw = stor.crypto.dec(t.get("xml_pw", ""))
+    except Exception:
+        pw = ""
+    host = _phone_host(base)
+    rows = [("Phonebook XML Download", "HTTPS"), ("HTTP/HTTPS User Name", slug), ("HTTP/HTTPS Password", pw or "(reset below)"),
+            ("Phonebook XML Path / Download Server", f"{host}/{slug}"), ("Phonebook Download Interval", "2 hours (120 min)"),
+            ("Remove Manually-edited Entries on Download", "Yes"), ("Sort Phonebook by", "Name")]
+    st.caption("On the Grandstream phone's web page: **Phonebook → Phonebook Management** (GRP26: *Phonebook → Phonebook "
+               "Management → Global Phonebook XML Settings*). Fill these in, Save & Apply, then press **Download** once to test.")
+    settings_table(rows)
+    with st.expander("Copy all as text"):
+        st.code("\n".join(f"{k}: {v}" for k, v in rows), language="text")
+    st.caption(f"Test in a browser: {base}/{slug}/phonebook.xml – log in as **{slug}** with the password above. "
+               "If a phone can't send a login, use this path instead (no user name/password): "
+               f"`{host}/{slug}/{pw}`")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button("Update their file now", key=f"pfup::{key}", **FULL_WIDTH):
+            try:
+                n = write_phone_file(slug)
+                st.session_state[f"pfmsg::{slug}"] = f"Phone book file updated – {n} contacts. Phones pick it up on their next download."
+            except Exception as e:
+                st.session_state[f"pfmsg::{slug}"] = f"Couldn't update the file: {e}"
+            st.rerun()
+    with c2:
+        if st.button("New password", key=f"pfpw::{key}", help="Old password stops working – update the phones", **FULL_WIDTH):
+            set_phone_login(slug, True)
+            st.session_state[f"pfmsg::{slug}"] = "New password set – update it on their phones."
+            st.rerun()
+    with c3:
+        if st.button("Turn off", key=f"pfoff::{key}", **FULL_WIDTH):
+            set_phone_login(slug, False)
+            st.rerun()
 
 
 def _bump_status():
@@ -1229,6 +1368,20 @@ the old phone book is left on the PBX until their phones are re-pointed, then de
 The settings are on **Phone settings** (Yealink / GRP26 / DP750 tabs, StartTLS on port 389). Don't roll them out to customer
 handsets on a shared PBX until restricted per-customer LDAP logins are sorted – today a phone must use the master LDAP login,
 and the filter isn't a security control.
+
+#### Desk-phone downloads (Grandstream XML phone book) – one-time setup
+Each customer's phones download their own phone book file every 2 hours with their own login – no master LDAP password on the phone.
+1. **GitHub:** create a fine-grained token, *Only select repositories → Phonebook-Data*, permission **Contents: Read-only**.
+2. **Cloudflare** (free account): Workers & Pages → Create → Worker → name it e.g. `phonebook` → Deploy → **Edit code** →
+   paste all of `phonebook-worker.js` → Deploy.
+3. Worker → Settings → Variables and Secrets: add **GITHUB_TOKEN** (type *Secret*, the token from step 1) and **REPO** (*Text*,
+   `SYComms/Phonebook-Data`) → Deploy.
+4. Here: Phone settings → pick a customer → **Grandstream download (XML)** → paste the worker's address
+   (e.g. `https://phonebook.<your-account>.workers.dev`) → Save.
+
+**Per customer:** Phone settings → customer → Grandstream download (XML) → **Turn on desk-phone downloads**, then type the settings
+shown into the phone (Phonebook → Phonebook Management), Save & Apply, press Download once. Their file updates automatically
+every time they publish changes; **Update their file now** after any change made directly on the PBX.
 
 #### When a customer forgets their password
 **Customers** → pick them → **Reset password** → send them the new one.
