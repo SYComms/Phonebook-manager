@@ -240,3 +240,32 @@ def from_display(df: pd.DataFrame) -> list[dict]:
 
 def export_csv(contacts: list[dict]) -> bytes:
     return to_display(contacts).to_csv(index=False).encode("utf-8-sig")
+
+
+def to_grandstream_xml(contacts: list[dict], group: str = "") -> str:
+    """Grandstream downloadable phone book (Phonebook XML Download). One <Contact> per entry, numbers on account 1."""
+    from xml.sax.saxutils import escape as x
+    out = ['<?xml version="1.0" encoding="UTF-8"?>', "<AddressBook>", "<version>1</version>"]
+    if group:
+        out += ["<pbgroup>", "<id>1</id>", f"<name>{x(group)}</name>", "</pbgroup>"]
+    n = 0
+    for c in sorted(contacts, key=lambda c: (c.get("calleridname") or c.get("accountnumber") or "").lower()):
+        nums = [(t, clean_number(c.get(f) or "")) for t, f in (("Work", "accountnumber"), ("Mobile", "mobilenumber"), ("Home", "homenumber"))]
+        nums = [(t, v) for t, v in nums if v]
+        if not nums:
+            continue
+        n += 1
+        name = (c.get("calleridname") or "").strip() or nums[0][1]
+        out += ["<Contact>", f"<id>{n}</id>", f"<FirstName>{x(name)}</FirstName>", "<LastName></LastName>", "<Frequent>0</Frequent>"]
+        for t, v in nums:
+            out += [f'<Phone type="{t}">', f"<phonenumber>{x(v)}</phonenumber>", "<accountindex>0</accountindex>", "</Phone>"]
+        out.append("<Primary>0</Primary>")
+        if c.get("department"):
+            out.append(f"<Company>{x(str(c['department']))}</Company>")
+        if c.get("position"):
+            out.append(f"<Job>{x(str(c['position']))}</Job>")
+        if group:
+            out.append("<Group>1</Group>")
+        out.append("</Contact>")
+    out.append("</AddressBook>")
+    return "\n".join(out) + "\n"
