@@ -83,6 +83,23 @@ class BaseStore:
                     p[f] = self.crypto.dec(p[f])
         return out
 
+    # extra files beside the data file (desk-phone XML phone books)
+    def get_file(self, path: str) -> str | None:
+        return self._get_file(path)[0]
+
+    def put_file(self, path: str, text: str, message: str) -> bool:
+        """Write a text file; returns False if it was already identical (nothing written)."""
+        old, ver = self._get_file(path)
+        if old == text:
+            return False
+        self._put_file(path, text, ver, message)
+        return True
+
+    def delete_file(self, path: str, message: str):
+        old, ver = self._get_file(path)
+        if old is not None:
+            self._del_file(path, ver, message)
+
     def update(self, change, message: str) -> dict:
         """change(data) edits the (decrypted) data in place. Retries once if someone else saved first."""
         with self.lock:
@@ -126,6 +143,28 @@ class LocalStore(BaseStore):
         with open(self.path, encoding="utf-8") as fh:
             return json.load(fh), None
 
+    def _side(self, path):
+        return os.path.join(os.path.dirname(os.path.abspath(self.path)), "pbstore-files", path)
+
+    def _get_file(self, path):
+        p = self._side(path)
+        if not os.path.exists(p):
+            return None, None
+        with open(p, encoding="utf-8") as fh:
+            return fh.read(), None
+
+    def _put_file(self, path, text, ver, message):
+        p = self._side(path)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def _del_file(self, path, ver, message):
+        try:
+            os.remove(self._side(path))
+        except FileNotFoundError:
+            pass
+
     def _write(self, data, version, message):
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -162,6 +201,31 @@ class GitHubStore(BaseStore):
         j = r.json()
         content = base64.b64decode(j.get("content", "")).decode("utf-8") or "{}"
         return json.loads(content), j.get("sha")
+
+    def _file_url(self, path):
+        return f"{self.API}/repos/{self.repo}/contents/{path}"
+
+    def _get_file(self, path):
+        r = self.http.get(self._file_url(path), params={"ref": self.branch}, timeout=20)
+        if r.status_code == 404:
+            return None, None
+        if r.status_code != 200:
+            raise StoreError(f"GitHub read of {path} failed (HTTP {r.status_code})")
+        j = r.json()
+        return base64.b64decode(j.get("content", "")).decode("utf-8"), j.get("sha")
+
+    def _put_file(self, path, text, ver, message):
+        body = {"message": message, "branch": self.branch, "content": base64.b64encode(text.encode("utf-8")).decode()}
+        if ver:
+            body["sha"] = ver
+        r = self.http.put(self._file_url(path), json=body, timeout=20)
+        if r.status_code not in (200, 201):
+            raise StoreError(f"GitHub save of {path} failed (HTTP {r.status_code}): {r.text[:150]}")
+
+    def _del_file(self, path, ver, message):
+        r = self.http.delete(self._file_url(path), json={"message": message, "branch": self.branch, "sha": ver}, timeout=20)
+        if r.status_code not in (200, 404):
+            raise StoreError(f"GitHub delete of {path} failed (HTTP {r.status_code})")
 
     def _write(self, data, version, message):
         body = {"message": message, "branch": self.branch,
