@@ -761,6 +761,12 @@ def tenant_view(slug: str, as_admin=False):
     # ---------------------------------------------------- 04 phone setup
     with st.container(key="card-setup"):
         section_header("04", "Set up your phones", "The settings that point your desk phones at this phone book")
+        if t.get("xml_on") and not as_admin:
+            st.success("Your desk phones download this phone book automatically (about every 2 hours). "
+                       "Anything you publish here reaches them on their next download.")
+            if t.get("xml_show"):
+                with st.expander("Desk-phone download settings"):
+                    customer_download_settings(slug)
         if wave_only and as_admin:
             with st.expander("Show phone settings (admin)", expanded=False):
                 phone_setup_panel(slug, admin=True, key=f"tv::{slug}")
@@ -1241,11 +1247,44 @@ def set_phone_login(slug: str, on: bool) -> str | None:
         save(lambda d: d["tenants"][slug].update(xml_on=True, xml_pw=enc), f"Desk-phone download login for {slug}")
     else:
         idx.pop(slug, None)
-        save(lambda d: [d["tenants"][slug].pop(k, None) for k in ("xml_on", "xml_pw")], f"Desk-phone downloads off for {slug}")
+        save(lambda d: [d["tenants"][slug].pop(k, None) for k in ("xml_on", "xml_pw", "xml_show")], f"Desk-phone downloads off for {slug}")
         stor.delete_file(f"phones/{slug}.xml", f"Remove desk-phone phone book for {slug}")
     stor.put_file("phones/index.json", json.dumps(idx, indent=2, sort_keys=True), f"Desk-phone logins ({slug})")
     return pw
 
+
+
+def customer_download_settings(slug: str):
+    """Customer's own view of their phone's download settings (only when admin allows it)."""
+    t = tenants().get(slug, {})
+    stor = get_store()
+    base = phone_files_url()
+    try:
+        pw = stor.crypto.dec(t.get("xml_pw", "")) if stor else ""
+    except Exception:
+        pw = ""
+    if not (base and pw):
+        st.caption("Ask support for your desk-phone settings.")
+        return
+    rows = [("Phonebook XML Download", "HTTPS"), ("HTTP/HTTPS User Name", slug), ("HTTP/HTTPS Password", pw),
+            ("Phonebook XML Path / Download Server", f"{_phone_host(base)}/{slug}"),
+            ("Phonebook Download Interval", "2 hours (120 min)"), ("Remove Manually-edited Entries on Download", "Yes")]
+    st.caption("On a Grandstream phone's web page: Phonebook → Phonebook Management. Fill these in, Save & Apply, then press Download.")
+    settings_table(rows)
+    st.caption("This login only opens your own phone book.")
+
+
+def refresh_phone_files_for_depts(pid, dept_ids):
+    """After contacts are changed directly in a department, rebuild the desk-phone file of any customer using it."""
+    done = []
+    for s_, t_ in tenants().items():
+        if tenant_pbx(s_) == pid and t_.get("xml_on") and t_.get("wave_dept_id") and int(t_["wave_dept_id"]) in {int(d) for d in dept_ids}:
+            try:
+                write_phone_file(s_)
+                done.append(t_.get("name", s_))
+            except Exception:
+                pass
+    return done
 
 def phone_download_panel(slug: str, key: str):
     """Admin: settings for the phone's 'Phonebook XML Download' – each customer gets their own login."""
@@ -1298,6 +1337,11 @@ def phone_download_panel(slug: str, key: str):
     st.caption(f"Test in a browser: {base}/{slug}/phonebook.xml – log in as **{slug}** with the password above. "
                "If a phone can't send a login, use this path instead (no user name/password): "
                f"`{host}/{slug}/{pw}`")
+    show = st.toggle("Show these settings in the customer's portal (so they can set up their own phones)",
+                     value=bool(t.get("xml_show")), key=f"pfshow::{key}")
+    if show != bool(t.get("xml_show")):
+        save(lambda d: d["tenants"][slug].update(xml_show=show), f"Customer can see desk-phone settings: {slug} = {show}")
+        st.rerun()
     c1, c2, c3 = st.columns(3)
     with c1:
         if st.button("Update their file now", key=f"pfup::{key}", **FULL_WIDTH):
@@ -1450,7 +1494,7 @@ def _ext_row(w, path):
             "Name": (w.get("fullname") or " ".join(x for x in (w.get("first_name"), w.get("last_name")) if x)).strip(),
             "Number": w.get("phone_number") or "", "Other number": w.get("family_number") or "",
             "Email": w.get("email") or "", "Note": w.get("comment") or "",
-            "_id": int(w.get("user_id") or 0), "_dn": ""}
+            "_id": int(w.get("user_id") or 0), "_dn": "", "_dept": int(w.get("department_id") or 0)}
 
 
 def wave_tab(ps, status, ts):
@@ -1503,7 +1547,7 @@ def wave_tab(ps, status, ts):
                                 if hit(c.values()):
                                     rows.append({"Where": f"Phone book · {dn.split(',')[0][3:]}", "Name": c.get("calleridname", ""),
                                                  "Number": c.get("accountnumber", ""), "Other number": c.get("mobilenumber", ""),
-                                                 "Email": c.get("email", ""), "Note": c.get("department", ""), "_id": 0, "_dn": dn})
+                                                 "Email": c.get("email", ""), "Note": c.get("department", ""), "_id": 0, "_dn": dn, "_dept": 0})
                         except Exception as e:
                             st.caption(f"⚠ {dn}: {e}")
                 if not rows:
@@ -1541,7 +1585,18 @@ def wave_tab(ps, status, ts):
                                 except Exception:
                                     pass
                             _apply_if(pid, client)
-                            st.session_state["wv_msg"] = (f"Removed {done} contact(s).", errs)
+                            files = refresh_phone_files_for_depts(pid, {r["_dept"] for r in sel if r.get("_dept")})
+                            dns = {r["_dn"].lower() for r in sel if r["_dn"]}
+                            for s_, t_ in tenants().items():
+                                if (tenant_pbx(s_) == pid and t_.get("xml_on") and not t_.get("wave_only")
+                                        and dn_for(t_.get("phonebook", s_)).lower() in dns):
+                                    try:
+                                        write_phone_file(s_)
+                                        files.append(t_.get("name", s_))
+                                    except Exception:
+                                        pass
+                            st.session_state["wv_msg"] = (f"Removed {done} contact(s)."
+                                                          + (f" Desk-phone file updated for {', '.join(sorted(set(files)))}." if files else ""), errs)
                             st.session_state.pop(f"wavesnap::{pid}", None)
                             st.session_state.pop("wv_del_ok", None)
                             st.rerun()
@@ -1692,7 +1747,9 @@ def wave_tab(ps, status, ts):
                         errs.append(f"{w['first_name']}: {e}")
                 _apply_if(pid, client)
                 st.session_state.pop(f"wavesnap::{pid}", None)
+                upd_files = refresh_phone_files_for_depts(pid, [dep])
                 st.session_state["wv_msg3"] = (f"Saved – {len(add)} added, {len(upd)} changed, {len(gone)} removed."
+                                               + (f" Desk-phone file updated for {', '.join(upd_files)}." if upd_files else "")
                                                + (f" Skipped {len(bad)} row(s) with no number." if bad else ""), errs)
                 st.rerun()
             if st.session_state.get("wv_msg3"):
