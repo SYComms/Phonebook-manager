@@ -211,10 +211,17 @@ def _make_store(kind, token, repo, key, path, branch, local_path):
 def get_store():
     s = store_settings()
     if s.get("github_token") and s.get("repo"):
-        return _make_store("github", s["github_token"], s["repo"], s.get("key"), s.get("path", "phonebook-data.json"),
-                           s.get("branch", "main"), None)
-    if s.get("local_path"):
-        return _make_store("local", None, None, s.get("key"), None, None, s["local_path"])
+        args = ("github", s["github_token"], s["repo"], s.get("key"), s.get("path", "phonebook-data.json"), s.get("branch", "main"), None)
+    elif s.get("local_path"):
+        args = ("local", None, None, s.get("key"), None, None, s["local_path"])
+    else:
+        return None
+    stor = _make_store(*args)
+    # a store object cached by an older version of the app lacks newer functions – rebuild it
+    if stor is not None and not hasattr(stor, "put_file"):
+        _make_store.clear()
+        stor = _make_store(*args)
+    return stor
     return None
 
 
@@ -1260,6 +1267,8 @@ def phone_download_panel(slug: str, key: str):
     if t.get("_src") != "store":
         st.caption("This customer is set in Secrets – move them to the data store to use downloads.")
         return
+    if st.session_state.get(f"pfmsg::{slug}") and not t.get("xml_on"):
+        st.error(st.session_state.pop(f"pfmsg::{slug}"))
     if not t.get("xml_on"):
         if st.button("Turn on desk-phone downloads for this customer", type="primary", key=f"pfon::{key}"):
             try:
@@ -1268,7 +1277,7 @@ def phone_download_panel(slug: str, key: str):
                     n = write_phone_file(slug)
                 st.session_state[f"pfmsg::{slug}"] = f"Done – {n} contacts in their phone book file."
             except Exception as e:
-                st.session_state[f"pfmsg::{slug}"] = f"Login created, but the phone book file couldn't be written yet: {e}"
+                st.session_state[f"pfmsg::{slug}"] = f"Couldn't finish turning on downloads: {e}"
             st.rerun()
         return
     if st.session_state.get(f"pfmsg::{slug}"):
