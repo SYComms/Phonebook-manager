@@ -269,3 +269,22 @@ def to_grandstream_xml(contacts: list[dict], group: str = "") -> str:
         out.append("</Contact>")
     out.append("</AddressBook>")
     return "\n".join(out) + "\n"
+
+
+def to_yealink_xml(contacts: list[dict]) -> str:
+    """Yealink Remote Phone Book (YealinkIPPhoneDirectory): one DirectoryEntry per contact, up to 3 numbers."""
+    from xml.sax.saxutils import escape as x
+    out = ['<?xml version="1.0" encoding="UTF-8"?>', "<YealinkIPPhoneDirectory>"]
+    for c in sorted(contacts, key=lambda c: (c.get("calleridname") or c.get("accountnumber") or "").lower()):
+        nums = [clean_number(c.get(f) or "") for f in ("accountnumber", "mobilenumber", "homenumber")]
+        nums = [n for n in nums if n]
+        if not nums:
+            continue
+        name = (c.get("calleridname") or "").strip() or nums[0]
+        out.append("<DirectoryEntry>")
+        out.append(f"<Name>{x(name)}</Name>")
+        for n in nums:
+            out.append(f"<Telephone>{x(n)}</Telephone>")
+        out.append("</DirectoryEntry>")
+    out.append("</YealinkIPPhoneDirectory>")
+    return "\n".join(out) + "\n"
