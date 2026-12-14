@@ -760,22 +760,19 @@ def tenant_view(slug: str, as_admin=False):
 
     # ---------------------------------------------------- 04 phone setup
     with st.container(key="card-setup"):
-        section_header("04", "Set up your phones", "The settings that point your desk phones at this phone book")
+        section_header("04", "Your desk phones", "How your desk phones get this contact list")
         if t.get("xml_on") and not as_admin:
-            st.success("Your desk phones download this phone book automatically (about every 2 hours). "
-                       "Anything you publish here reaches them on their next download.")
+            st.success("Your Wave app and desk phones use this one contact list. Desk phones pick up changes on their "
+                       "next download (about every 2 hours).")
             if t.get("xml_show"):
                 with st.expander("Desk-phone download settings"):
                     customer_download_settings(slug)
-        if wave_only and as_admin:
-            with st.expander("Show phone settings (admin)", expanded=False):
-                phone_setup_panel(slug, admin=True, key=f"tv::{slug}")
-        elif wave_only:
+        if as_admin:
+            with st.expander("Desk-phone settings (admin)", expanded=False):
+                phone_download_panel(slug, key=f"tv::{slug}")
+        elif not t.get("xml_on"):
             st.caption("Your contacts appear in the Wave app automatically. Your desk phones are set up by "
                        f"{brand_of(slug)['name']} support – {support_line(brand_of(slug))}.")
-        else:
-            with st.expander("Show phone settings", expanded=False):
-                phone_setup_panel(slug, admin=as_admin, key=f"tv::{slug}")
 
     # hero last so the stepper reflects this run
     steps = [("Prepare", "done" if pending or result else "active"),
@@ -1231,6 +1228,7 @@ def write_phone_file(slug: str, contacts=None) -> int | None:
     contacts = tenant_contacts(slug) if contacts is None else contacts
     xml = pb.to_grandstream_xml(contacts, group=t.get("name", slug))
     stor.put_file(f"phones/{slug}.xml", xml, f"Desk-phone phone book for {slug}")
+    stor.put_file(f"phones/{slug}.yealink.xml", pb.to_yealink_xml(contacts), f"Desk-phone phone book for {slug} (Yealink)")
     return xml.count("<Contact>")
 
 
@@ -1249,9 +1247,33 @@ def set_phone_login(slug: str, on: bool) -> str | None:
         idx.pop(slug, None)
         save(lambda d: [d["tenants"][slug].pop(k, None) for k in ("xml_on", "xml_pw", "xml_show")], f"Desk-phone downloads off for {slug}")
         stor.delete_file(f"phones/{slug}.xml", f"Remove desk-phone phone book for {slug}")
+        stor.delete_file(f"phones/{slug}.yealink.xml", f"Remove desk-phone phone book for {slug} (Yealink)")
     stor.put_file("phones/index.json", json.dumps(idx, indent=2, sort_keys=True), f"Desk-phone logins ({slug})")
     return pw
 
+
+
+def download_rows(slug: str, pw: str):
+    base = phone_files_url()
+    host = _phone_host(base)
+    gs = [("Phonebook XML Download", "HTTPS"), ("HTTP/HTTPS User Name", slug), ("HTTP/HTTPS Password", pw),
+          ("Phonebook XML Path / Download Server", f"{host}/{slug}"), ("Phonebook Download Interval", "2 hours (120 min)"),
+          ("Remove Manually-edited Entries on Download", "Yes")]
+    yl = [("Remote URL", f"{base}/{slug}/{pw}/yealink.xml"), ("Display Name", tenants().get(slug, {}).get("name", slug)),
+          ("Incoming/Outgoing Call Lookup", "ON"), ("Update Time Interval (Seconds)", "7200")]
+    return gs, yl
+
+
+def show_download_settings(slug: str, pw: str, key: str):
+    gs, yl = download_rows(slug, pw)
+    tg, ty = st.tabs(["Grandstream", "Yealink"])
+    with tg:
+        st.caption("Phone web page → **Phonebook → Phonebook Management**. Fill these in, Save & Apply, then press **Download** once.")
+        settings_table(gs)
+    with ty:
+        st.caption("Phone web page → **Directory → Remote Phone Book** → line 1. Fill these in and press **Confirm**. "
+                   "(Yealink has no login box, so the password is part of the address – treat the address like a password.)")
+        settings_table(yl)
 
 
 def customer_download_settings(slug: str):
@@ -1266,12 +1288,8 @@ def customer_download_settings(slug: str):
     if not (base and pw):
         st.caption("Ask support for your desk-phone settings.")
         return
-    rows = [("Phonebook XML Download", "HTTPS"), ("HTTP/HTTPS User Name", slug), ("HTTP/HTTPS Password", pw),
-            ("Phonebook XML Path / Download Server", f"{_phone_host(base)}/{slug}"),
-            ("Phonebook Download Interval", "2 hours (120 min)"), ("Remove Manually-edited Entries on Download", "Yes")]
-    st.caption("On a Grandstream phone's web page: Phonebook → Phonebook Management. Fill these in, Save & Apply, then press Download.")
-    settings_table(rows)
-    st.caption("This login only opens your own phone book.")
+    show_download_settings(slug, pw, key=f"cust::{slug}")
+    st.caption("These settings only open your own phone book – keep them to yourself.")
 
 
 def refresh_phone_files_for_depts(pid, dept_ids):
@@ -1286,13 +1304,44 @@ def refresh_phone_files_for_depts(pid, dept_ids):
                 pass
     return done
 
+
+def convert_to_downloads(slug: str) -> str:
+    """Old LDAP phone book → department (Wave) contacts + desk-phone downloads. The old ou=… book is left on the PBX."""
+    t = tenants().get(slug, {})
+    pid = tenant_pbx(slug)
+    client = get_client(pid)
+    msgs = []
+    if not t.get("wave_only"):
+        contacts = client.list_contacts(dn_for(t.get("phonebook", slug)))
+        dept_id, dept_name = t.get("wave_dept_id"), t.get("wave_dept_name")
+        if not dept_id:
+            want = wv.dept_name_for(t.get("name", slug))
+            existing = next((d for d in client.list_departments() if d["id"] != 1
+                             and re.sub(r"[^a-z0-9]", "", d["name"].lower()) == re.sub(r"[^a-z0-9]", "", want.lower())), None)
+            dept_id = existing["id"] if existing else client.add_department(want, 3, 1)
+            dept_name = existing["name"] if existing else want
+            msgs.append(f"department {dept_name} {'linked' if existing else 'created'}")
+        r = wv.sync(client, int(dept_id), contacts)
+        _apply_if(pid, client)
+        msgs.append(f"{len(contacts)} contacts copied into their Wave contacts ({r['added']} new, {r['updated']} updated)")
+        save(lambda d: d["tenants"][slug].update(wave_only=True, wave_dept_id=int(dept_id), wave_dept_name=dept_name),
+             f"Convert {slug} to Wave + desk-phone downloads")
+    if phone_files_url():
+        if not tenants().get(slug, {}).get("xml_on"):
+            set_phone_login(slug, True)
+        n = write_phone_file(slug)
+        msgs.append(f"desk-phone file ready ({n} contacts)")
+    else:
+        msgs.append("set up the download service address (Desk phones tab) to finish")
+    return "; ".join(msgs)
+
 def phone_download_panel(slug: str, key: str):
     """Admin: settings for the phone's 'Phonebook XML Download' – each customer gets their own login."""
     t = tenants().get(slug, {})
     stor = get_store()
     base = phone_files_url()
-    st.caption("Instead of LDAP, the phone downloads this customer's own phone book file every 2 hours, using a login that "
-               "only works for this customer – no master LDAP password on the phone.")
+    st.caption("The phones download this customer's own phone book (their Wave contacts) every 2 hours, with a login that only "
+               "opens this customer's file.")
     if not stor:
         st.warning("Needs the data store.")
         return
@@ -1326,17 +1375,8 @@ def phone_download_panel(slug: str, key: str):
     except Exception:
         pw = ""
     host = _phone_host(base)
-    rows = [("Phonebook XML Download", "HTTPS"), ("HTTP/HTTPS User Name", slug), ("HTTP/HTTPS Password", pw or "(reset below)"),
-            ("Phonebook XML Path / Download Server", f"{host}/{slug}"), ("Phonebook Download Interval", "2 hours (120 min)"),
-            ("Remove Manually-edited Entries on Download", "Yes"), ("Sort Phonebook by", "Name")]
-    st.caption("On the Grandstream phone's web page: **Phonebook → Phonebook Management** (GRP26: *Phonebook → Phonebook "
-               "Management → Global Phonebook XML Settings*). Fill these in, Save & Apply, then press **Download** once to test.")
-    settings_table(rows)
-    with st.expander("Copy all as text"):
-        st.code("\n".join(f"{k}: {v}" for k, v in rows), language="text")
-    st.caption(f"Test in a browser: {base}/{slug}/phonebook.xml – log in as **{slug}** with the password above. "
-               "If a phone can't send a login, use this path instead (no user name/password): "
-               f"`{host}/{slug}/{pw}`")
+    show_download_settings(slug, pw or "(press New password)", key=key)
+    st.caption(f"Test in a browser: {base}/{slug}/phonebook.xml – log in as **{slug}** with the password above.")
     show = st.toggle("Show these settings in the customer's portal (so they can set up their own phones)",
                      value=bool(t.get("xml_show")), key=f"pfshow::{key}")
     if show != bool(t.get("xml_show")):
@@ -1429,11 +1469,12 @@ Each customer's phones download their own phone book file every 2 hours with the
    paste all of `phonebook-worker.js` → Deploy.
 3. Worker → Settings → Variables and Secrets: add **GITHUB_TOKEN** (type *Secret*, the token from step 1) and **REPO** (*Text*,
    `SYComms/Phonebook-Data`) → Deploy.
-4. Here: Phone settings → pick a customer → **Grandstream download (XML)** → paste the worker's address
+4. Here: Desk phones → pick a customer → paste the worker's address
    (e.g. `https://phonebook.<your-account>.workers.dev`) → Save.
 
-**Per customer:** Phone settings → customer → Grandstream download (XML) → **Turn on desk-phone downloads**, then type the settings
-shown into the phone (Phonebook → Phonebook Management), Save & Apply, press Download once. Their file updates automatically
+**Per customer:** downloads switch on automatically when you add a customer (or press **Turn on desk-phone downloads** on the
+Desk phones tab). Type the Grandstream or Yealink settings shown into the phone. Old LDAP customers: Customers → pick them →
+**Convert to Wave + desk-phone downloads**. Their file updates automatically
 every time they publish changes; **Update their file now** after any change made directly on the PBX.
 
 #### When a customer forgets their password
@@ -2147,7 +2188,7 @@ def admin_view():
                                 root_ok=sorted(set(d["pbx"][pid].get("root_ok") or []) | set(keep))), f"Allow top-level extensions on {pid}")
                             st.rerun()
 
-    names = ["Customers", "Health check", "Add customer", "Departments", "Wave & contacts", "Phone settings", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
+    names = ["Customers", "Health check", "Add customer", "Departments", "Wave & contacts", "Desk phones", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
     tabs = dict(zip(names, st.tabs(names)))
 
     # ---------------------------------------------------- customers
@@ -2168,12 +2209,10 @@ def admin_view():
                     online, counts, _ = status.get(pid, (False, {}, ""))
                     wo = bool(t.get("wave_only"))
                     rows.append({"Customer": t.get("name", slug), "Login": slug, "Brand": brand_of(slug)["name"],
-                                 "Phone system": ps.get(pid, {}).get("name", pid or "—"), "Method": "Department" if wo else "Own phone book (old)",
-                                 "Phone book": f"Department {t.get('wave_dept_name', '?')}" if wo else dn,
-                                 "On PBX": "Dept" if wo else (("✅" if dn in counts else "❌ missing") if online else "? offline"),
-                                 "Contacts": "—" if wo else counts.get(dn, 0), "Wave": t.get("wave_dept_name") or "—",
-                                 "Status": "Admin-managed" if t.get("admin_managed") else ("Disabled" if t.get("disabled") else "Active"),
-                                 "Saved in": "App" if t["_src"] == "store" else "Secrets"})
+                                 "Phone system": ps.get(pid, {}).get("name", pid or "—"),
+                                 "Wave contacts": t.get("wave_dept_name") or "—",
+                                 "Desk phones": "✅ Download" if t.get("xml_on") else ("⚠ Old LDAP – convert" if not wo else "Off"),
+                                 "Login status": "No login yet" if t.get("admin_managed") else ("Disabled" if t.get("disabled") else "Active")})
                 f1, f2, f3 = columns([3, 1.4, 1.4])
                 with f1:
                     cq = st.text_input("Find a customer", key="cust_q", placeholder="Type part of a name, login or department").strip().lower()
@@ -2181,8 +2220,8 @@ def admin_view():
                     fp = st.selectbox("Phone system", ["all"] + list(ps), key="cust_fp",
                                       format_func=lambda k: "All systems" if k == "all" else ps[k].get("name", k))
                 with f3:
-                    fm = st.selectbox("Show", ["all", "dept", "book", "nologin"], key="cust_fm",
-                                      format_func=lambda k: {"all": "Everyone", "dept": "Department / Wave", "book": "Old phone book",
+                    fm = st.selectbox("Show", ["all", "dl", "book", "nologin"], key="cust_fm",
+                                      format_func=lambda k: {"all": "Everyone", "dl": "Desk-phone downloads on", "book": "Old LDAP – to convert",
                                                              "nologin": "No login yet"}[k])
                 def _keep(r):
                     t_ = ts[r["Login"]]
@@ -2190,7 +2229,7 @@ def admin_view():
                         return False
                     if fp != "all" and tenant_pbx(r["Login"]) != fp:
                         return False
-                    if fm == "dept" and not t_.get("wave_only"):
+                    if fm == "dl" and not t_.get("xml_on"):
                         return False
                     if fm == "book" and t_.get("wave_only"):
                         return False
@@ -2257,6 +2296,24 @@ def admin_view():
                                 save(lambda d: d["tenants"][pick].update(brand=nb), f"Brand {pick} as {nb}")
                                 st.rerun()
                         st.caption(f"Their login link: {login_link(brand_of(pick)['key'])}")
+                        if not t.get("wave_only"):
+                            with st.container(border=True):
+                                st.markdown("**⚠ Still on an old LDAP phone book** – convert to Wave contacts + desk-phone download "
+                                            "(safer: no master LDAP password on their phones).")
+                                st.caption("Copies their phone book into their Wave contacts, turns on desk-phone downloads and gives you "
+                                           "the new phone settings. Their old phone book stays on the PBX until you remove it, so phones "
+                                           "keep working until you change them.")
+                                if st.button("Convert to Wave + desk-phone downloads", type="primary", key=f"conv::{pick}"):
+                                    try:
+                                        with st.spinner("Converting…"):
+                                            msg = convert_to_downloads(pick)
+                                        st.session_state["conv_msg"] = (f"{t.get('name', pick)}: {msg}. Next: Desk phones tab for the new phone settings.", True)
+                                    except Exception as e:
+                                        st.session_state["conv_msg"] = (f"Couldn't convert: {e}", False)
+                                    st.rerun()
+                        if st.session_state.get("conv_msg"):
+                            m_, ok_ = st.session_state.pop("conv_msg")
+                            (st.success if ok_ else st.error)(m_)
                         wave_panel(pick, t)
                     else:
                         st.caption("This customer is set in Secrets, so it's read-only here – use *Phone systems → Move everything from Secrets* to manage it in the app.")
@@ -2300,11 +2357,9 @@ def admin_view():
                     new_brand = st.selectbox("Brand", list(bs), format_func=lambda k: bs[k]["name"], key="new_brand",
                                              help="What the customer sees: name, support email and phone")
                 name = st.text_input("Company name", placeholder="e.g. Rehal Autohaus Ltd", key=f"new_name::{st.session_state.get('new_gen', 0)}")
-                method = st.radio("How their contacts are kept", ["dept", "book"], horizontal=True, key="new_method",
-                                  index=0 if stor else 1, disabled=not stor,
-                                  format_func=lambda k: "Department method (standard)" if k == "dept" else "Separate phone book (old method)",
-                                  help="Department method: one contact list in the PBX's Company Contacts – shows in Wave and, "
-                                       "via a department filter, on desk phones. Needs the data store.")
+                method = "dept" if stor else "book"
+                if not stor:
+                    st.warning("Needs the data store.")
                 if method == "dept":
                     two = st.toggle("Company department with a sub-department (engineering standard)", value=True, key="new_two",
                                     help="e.g. Rehal_Autohaus → Rehal. Extensions and contacts go in the sub-department.")
@@ -2403,6 +2458,13 @@ def admin_view():
                                 info["title"] += f" Wave department: {rec['wave_dept_name']}" + (" (existing)" if existing else " (new)") + "."
                         if stor:
                             save(lambda d: d["tenants"].update({login: rec}), f"Add customer {login}")
+                            if method == "dept" and phone_files_url():
+                                try:
+                                    set_phone_login(login, True)
+                                    write_phone_file(login)
+                                    info["title"] += " Desk-phone downloads are on (settings on the Desk phones tab)."
+                                except Exception as e:
+                                    info["title"] += f" (Desk-phone downloads couldn't be turned on yet: {e})"
                         else:
                             info["snippet"] = (f'[tenants.{login}]\nname = {toml_str(rec["name"])}\npbx = "{pid}"\nbrand = "{new_brand}"\n'
                                                f'phonebook = "{book}"\npassword_hash = "{rec["password_hash"]}"')
@@ -2527,16 +2589,23 @@ def admin_view():
         health_tab(ps, status, ts)
 
     # ---------------------------------------------------- phone settings
-    with tabs["Phone settings"]:
+    with tabs["Desk phones"]:
         with st.container(key="card-phones"):
-            section_header("03", "Phone settings", "What to put in each customer's desk phones so they only see their own contacts")
+            section_header("03", "Desk phones", "Each customer's phones download their own phone book (their Wave contacts)")
             if not ts:
-                st.caption("Add a customer first.")
+                st.caption("No customers yet.")
             else:
-                pick = st.selectbox("Customer", list(ts), format_func=lambda s: f"{ts[s].get('name', s)} ({s})", key="ps_pick")
-                phone_setup_panel(pick, admin=True, key="admin_ps")
+                pick_p = st.selectbox("Customer", sorted(ts, key=lambda k: ts[k].get("name", k).lower()),
+                                      format_func=lambda k: f"{ts[k].get('name', k)} ({k})", key="phones_pick")
+                st.caption(f"Phone system: {pbx_label(tenant_pbx(pick_p))}")
+                if not ts[pick_p].get("wave_only"):
+                    st.warning("This customer still uses an old LDAP phone book. Convert them on the Customers tab "
+                               "(pick them → **Convert to Wave + desk-phone downloads**).")
+                phone_download_panel(pick_p, key=f"dp::{pick_p}")
+                if not ts[pick_p].get("wave_only"):
+                    with st.expander("Old LDAP phone settings (until their phones are moved over)"):
+                        phone_setup_panel(pick_p, admin=True, key=f"ps::{pick_p}")
 
-    # ---------------------------------------------------- phone systems
     with tabs["Phone systems"]:
         with st.container(key="card-pbx"):
             section_header("04", "Phone systems", "The PBXs this app manages phone books on")
