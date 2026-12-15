@@ -3,7 +3,8 @@ import time
 
 import requests
 
-SCOPE = "ZohoCRM.modules.accounts.READ,ZohoCRM.modules.notes.ALL,ZohoCRM.modules.attachments.ALL"
+SCOPE = ("ZohoCRM.modules.accounts.READ,ZohoCRM.modules.contacts.READ,ZohoCRM.modules.notes.ALL,"
+         "ZohoCRM.modules.attachments.ALL,ZohoCRM.send_mail.all.CREATE,ZohoCRM.Files.CREATE")
 DC = {"eu": ("https://accounts.zoho.eu", "https://www.zohoapis.eu"),
       "com": ("https://accounts.zoho.com", "https://www.zohoapis.com"),
       "uk": ("https://accounts.zoho.uk", "https://www.zohoapis.uk")}
@@ -81,3 +82,42 @@ class ZohoCRM:
         if r.status_code not in (200, 201) or d.get("code") != "SUCCESS":
             raise ZohoError(f"Attachment not added: {d.get('message') or r.text[:150]}")
         return d.get("details", {}).get("id")
+
+    def account_contacts(self, account_id):
+        """Contacts on the Account that have an email address."""
+        r = self.http.get(f"{self.api}/crm/v6/Accounts/{account_id}/Contacts", headers=self._h(), timeout=20,
+                          params={"fields": "Full_Name,First_Name,Email,Title", "per_page": 50})
+        if r.status_code == 204:
+            return []
+        if r.status_code != 200:
+            raise ZohoError(_scope_hint(r, "Couldn't read the Account's contacts"))
+        return [{"id": c["id"], "name": c.get("Full_Name") or "", "first": c.get("First_Name") or "",
+                 "email": c.get("Email") or "", "title": c.get("Title") or ""}
+                for c in r.json().get("data", []) if c.get("Email")]
+
+    def upload_file(self, filename, data, mime="application/pdf"):
+        r = self.http.post(f"{self.api}/crm/v6/files", headers=self._h(), timeout=60, files={"file": (filename, data, mime)})
+        j = r.json() if r.content else {}
+        d = (j.get("data") or [{}])[0]
+        if r.status_code not in (200, 201) or d.get("code") != "SUCCESS":
+            raise ZohoError(_scope_hint(r, "Couldn't upload the welcome pack for the email"))
+        return d["details"]["id"]
+
+    def send_mail(self, contact_id, from_name, from_email, to_name, to_email, subject, html, file_ids=()):
+        body = {"data": [{"from": {"user_name": from_name, "email": from_email},
+                          "to": [{"user_name": to_name, "email": to_email}],
+                          "subject": subject, "content": html, "mail_format": "html",
+                          "attachments": [{"id": i} for i in file_ids]}]}
+        r = self.http.post(f"{self.api}/crm/v6/Contacts/{contact_id}/actions/send_mail", headers=self._h(), timeout=30, json=body)
+        j = r.json() if r.content else {}
+        d = (j.get("data") or [{}])[0]
+        if r.status_code not in (200, 201) or d.get("code") != "SUCCESS":
+            raise ZohoError(_scope_hint(r, f"Email not sent: {d.get('message') or ''}"))
+        return True
+
+
+def _scope_hint(r, msg):
+    txt = r.text[:200] if r is not None else ""
+    if "OAUTH_SCOPE_MISMATCH" in txt or "scope" in txt.lower():
+        return msg + " – Zoho needs the new permissions: make a fresh grant code on the Zoho tab and update Secrets."
+    return f"{msg} (HTTP {r.status_code}): {txt}"
