@@ -1549,8 +1549,11 @@ def zoho_send_panel(login: str, pw: str, desk, key: str):
                                             link=login_link(b.get("key", "sycomms")), desk_rows=desk, wave=True)
                     fname = f"Welcome pack - {re.sub(r'[^A-Za-z0-9 ._-]', '', t.get('name', login)).strip() or login}.pdf"
                     fid = zc.upload_file(fname, pdf)
+                    ftype = next((x.get("type", "") for x in (allowed or []) if x["email"] == frm), "")
+                    oe = None if not ftype else ftype != "primary"
                     zc.send_mail(to, b["name"], frm, c["name"] or c["email"], c["email"],
-                                 f"Your {b['name']} shared phone book – login details", welcome_email_html(c, t, b, login, pw), [fid])
+                                 f"Your {b['name']} shared phone book – login details", welcome_email_html(c, t, b, login, pw), [fid],
+                                 org_email=oe)
                 st.success(f"Welcome pack emailed to {c['email']} from {frm}.")
             except Exception as e:
                 st.error(f"Couldn't send the email: {e}")
