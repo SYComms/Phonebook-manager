@@ -24,16 +24,19 @@ import ucm as _ucm_mod
 import phonebook as _pb_mod
 import store as _store_mod
 import wave as _wave_mod
+import welcome as _welcome_mod
+import zoho as _zoho_mod
 
 # Streamlit Cloud re-runs app.py after a GitHub push but can keep OLD copies of these helper files in memory.
 # Reloading them every run (cheap) means a push always takes full effect – no reboot needed.
-for _m in (_ucm_mod, _pb_mod, _store_mod, _wave_mod):
+for _m in (_ucm_mod, _pb_mod, _store_mod, _wave_mod, _welcome_mod, _zoho_mod):
     importlib.reload(_m)
 
 import phonebook as pb
 from store import GitHubStore, LocalStore, StoreError, new_key
 import wave as wv
 import welcome
+import zoho
 from ucm import BASE_DN, PROTECTED_DNS, VERSION, MockUCM, UCMClient, UCMError, dn_for
 
 st.set_page_config(page_title="Phone Book Manager", page_icon="📇", layout="wide")
@@ -1418,6 +1421,116 @@ def _once(key, render):
 
 
 
+
+# ============================================================ Zoho CRM (welcome pack as a note on the Account)
+def zoho_settings() -> dict:
+    try:
+        return dict(st.secrets.get("zoho", {}))
+    except Exception:
+        return {}
+
+
+@st.cache_resource(show_spinner=False)
+def _make_zoho(cid, secret, refresh, dc, version):
+    return zoho.ZohoCRM(cid, secret, refresh, dc=dc)
+
+
+def get_zoho():
+    z = zoho_settings()
+    if not (z.get("client_id") and z.get("client_secret") and z.get("refresh_token")):
+        return None
+    return _make_zoho(z["client_id"], z["client_secret"], z["refresh_token"], z.get("dc", "eu"), VERSION)
+
+
+def zoho_send_panel(login: str, pw: str, desk, key: str):
+    """Add a note + the welcome pack PDF to the customer's Zoho CRM Account."""
+    zc = get_zoho()
+    if not zc:
+        st.caption("Connect Zoho (Zoho tab) to add the welcome pack to the customer's Zoho Account as a note.")
+        return
+    t = tenants().get(login, {})
+    with st.expander("Add to Zoho CRM (note + welcome pack on their Account)"):
+        acc_id = t.get("zoho_account_id")
+        q = st.text_input("Find their Zoho Account", value=t.get("name", login), key=f"{key}::zq")
+        try:
+            found = zc.search_accounts(q)
+        except Exception as e:
+            found = []
+            st.error(str(e))
+        if acc_id and not any(a["id"] == acc_id for a in found):
+            found = [{"id": acc_id, "name": t.get("zoho_account_name", "Linked account"), "city": "", "phone": ""}] + found
+        if not found:
+            st.caption("No matching Accounts – try a shorter name.")
+            return
+        ids = [a["id"] for a in found]
+        pick = st.selectbox("Account", ids, index=ids.index(acc_id) if acc_id in ids else 0, key=f"{key}::za",
+                            format_func=lambda i: next(f"{a['name']}" + (f" · {a['city']}" if a["city"] else "")
+                                                       + (f" · {a['phone']}" if a["phone"] else "") for a in found if a["id"] == i))
+        with_pw = st.toggle("Include the password in the Zoho copy", value=False, key=f"{key}::zpw",
+                            help="Off: the PDF in Zoho says the password was sent separately, so it isn't visible to everyone with CRM access.")
+        if st.button("Add note + welcome pack to Zoho", type="primary", key=f"{key}::zgo"):
+            b = brand_of(login)
+            try:
+                pdf = welcome.build_pdf(company=t.get("name", login), brand=b, login=login,
+                                        password=pw if with_pw else "(sent to you separately)",
+                                        link=login_link(b.get("key", "sycomms")), desk_rows=desk if with_pw else None, wave=True)
+                who = st.session_state.get("who", "admin")
+                note = (f"Phone Book Manager login issued {time.strftime('%d/%m/%Y %H:%M')} by {who}.\n"
+                        f"Web address: {login_link(b.get('key', 'sycomms'))}\nUsername: {login}\n"
+                        f"Password: {'in the attached welcome pack' if with_pw else 'given to the customer separately (not stored in Zoho)'}\n"
+                        f"Desk-phone downloads: {'on' if t.get('xml_on') else 'off'}.")
+                zc.add_note(pick, f"{b['name']} phone book – welcome pack", note)
+                fname = f"Welcome pack - {re.sub(r'[^A-Za-z0-9 ._-]', '', t.get('name', login)).strip() or login}.pdf"
+                zc.attach(pick, fname, pdf)
+                name = next((a["name"] for a in found if a["id"] == pick), "")
+                if t.get("_src") == "store" and (t.get("zoho_account_id") != pick):
+                    save(lambda d: d["tenants"][login].update(zoho_account_id=pick, zoho_account_name=name),
+                         f"Link {login} to Zoho Account {name}")
+                st.success(f"Added to Zoho: note + welcome pack on {name}.")
+            except Exception as e:
+                st.error(f"Couldn't add it to Zoho: {e}")
+
+
+def zoho_tab():
+    with st.container(key="card-zoho"):
+        section_header("Z", "Zoho CRM", "Connect Zoho so welcome packs are saved as notes on the customer's Account")
+        z = zoho_settings()
+        zc = get_zoho()
+        if zc:
+            try:
+                zc.token()
+                st.success(f"Connected to Zoho CRM ({z.get('dc', 'eu').upper()} data centre).")
+            except Exception as e:
+                st.error(f"Zoho settings are in Secrets but the connection failed: {e}")
+        else:
+            st.info("Not connected yet – follow the steps below, then add the result to Streamlit Secrets.")
+        dc = st.selectbox("Zoho data centre", list(zoho.DC), index=0,
+                          format_func=lambda k: {"eu": "EU (zoho.eu)", "com": "US (zoho.com)", "uk": "UK (zoho.uk)"}[k], key="zoho_dc")
+        cu = zoho.console_url(dc)
+        render_html(f'<div class="pe-note"><b>1.</b> Open <a href="{cu}" target="_blank">{cu}</a> → <b>Add Client → Self Client</b> '
+                    '(or open your existing Self Client) and copy its <b>Client ID</b> and <b>Client Secret</b>.<br/>'
+                    '<b>2.</b> On the Self Client open <b>Generate Code</b>, paste the scope below, set time to <b>10 minutes</b>, '
+                    'description "Phone Book Manager", press <b>Create</b> and copy the code.<br/>'
+                    '<b>3.</b> Paste all three here and press <b>Get refresh token</b> – within 10 minutes of creating the code.</div>')
+        st.code(zoho.SCOPE, language="text")
+        a, b = st.columns(2)
+        with a:
+            cid = st.text_input("Client ID", key="zoho_cid")
+        with b:
+            secret = st.text_input("Client Secret", type="password", key="zoho_secret")
+        code = st.text_input("Grant code", type="password", key="zoho_code")
+        if st.button("Get refresh token", type="primary", disabled=not (cid and secret and code), key="zoho_go"):
+            try:
+                rt = zoho.exchange_grant_code(cid, secret, code, dc=dc)
+                st.session_state["zoho_toml"] = (f'[zoho]\nclient_id = "{cid.strip()}"\nclient_secret = "{secret.strip()}"\n'
+                                                 f'refresh_token = "{rt}"\ndc = "{dc}"')
+            except Exception as e:
+                st.error(f"Zoho said: {e}. Grant codes only work once and expire after 10 minutes – make a new one and try again.")
+        if st.session_state.get("zoho_toml"):
+            st.success("Got it. Copy this to the end of Streamlit → Manage app → Settings → Secrets and save – the app reconnects.")
+            st.code(st.session_state["zoho_toml"], language="toml")
+            st.caption("This contains your Zoho keys – paste it into Secrets only, don't email it.")
+
 def welcome_pack_button(login: str, pw: str, key: str):
     """Download a branded 2-page welcome pack with the customer's login (and, optionally, their desk-phone settings)."""
     t = tenants().get(login, {})
@@ -1438,6 +1551,7 @@ def welcome_pack_button(login: str, pw: str, key: str):
                            mime="application/pdf")
     except Exception as e:
         st.caption(f"Couldn't build the welcome pack: {e}")
+    zoho_send_panel(login, pw, desk, key=key)
 
 def _login_card(info):
     st.success(info["title"])
@@ -2213,7 +2327,7 @@ def admin_view():
                                 root_ok=sorted(set(d["pbx"][pid].get("root_ok") or []) | set(keep))), f"Allow top-level extensions on {pid}")
                             st.rerun()
 
-    names = ["Customers", "Health check", "Add customer", "Departments", "Wave & contacts", "Desk phones", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
+    names = ["Customers", "Health check", "Add customer", "Departments", "Wave & contacts", "Desk phones", "Phone systems"] + (["Staff"] if owner else []) + ["Zoho", "How to"]
     tabs = dict(zip(names, st.tabs(names)))
 
     # ---------------------------------------------------- customers
@@ -2853,6 +2967,9 @@ def admin_view():
                     st.caption("Staff can do everything except manage staff logins. The owner login (admin) stays in Secrets.")
 
     # ---------------------------------------------------- how to
+    with tabs["Zoho"]:
+        zoho_tab()
+
     with tabs["How to"]:
         with st.container(key="card-howto"):
             section_header("08", "How to", "Step-by-step guides for the team")
