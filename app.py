@@ -33,6 +33,7 @@ for _m in (_ucm_mod, _pb_mod, _store_mod, _wave_mod):
 import phonebook as pb
 from store import GitHubStore, LocalStore, StoreError, new_key
 import wave as wv
+import welcome
 from ucm import BASE_DN, PROTECTED_DNS, VERSION, MockUCM, UCMClient, UCMError, dn_for
 
 st.set_page_config(page_title="Phone Book Manager", page_icon="📇", layout="wide")
@@ -1416,12 +1417,36 @@ def _once(key, render):
             st.rerun()
 
 
+
+def welcome_pack_button(login: str, pw: str, key: str):
+    """Download a branded 2-page welcome pack with the customer's login (and, optionally, their desk-phone settings)."""
+    t = tenants().get(login, {})
+    b = brand_of(login)
+    desk = None
+    if t.get("xml_on") and phone_files_url():
+        if st.checkbox("Include desk-phone settings (for customers who set up their own phones)", key=f"{key}::desk"):
+            try:
+                xml_pw = get_store().crypto.dec(t.get("xml_pw", ""))
+                desk = download_rows(login, xml_pw)
+            except Exception:
+                st.caption("Couldn't read their desk-phone settings – press New password on the Desk phones tab.")
+    try:
+        pdf = welcome.build_pdf(company=t.get("name", login), brand=b, login=login, password=pw,
+                                link=login_link(b.get("key", "sycomms")), desk_rows=desk, wave=True)
+        st.download_button("⬇ Download welcome pack (PDF)", pdf, type="primary", key=f"{key}::dl",
+                           file_name=f"Welcome pack - {re.sub(r'[^A-Za-z0-9 ._-]', '', t.get('name', login)).strip() or login}.pdf",
+                           mime="application/pdf")
+    except Exception as e:
+        st.caption(f"Couldn't build the welcome pack: {e}")
+
 def _login_card(info):
     st.success(info["title"])
     st.markdown("**Send these to the customer** (the password is only shown now):" if info.get("customer", True)
                 else "**Give these to your colleague** (the password is only shown now):")
     st.code(f"{info.get('brand_name', 'Phone Book Manager')} phone book: {info.get('link') or app_url()}\n"
             f"Username: {info['login']}\nPassword: {info['pw']}", language="text")
+    if info.get("customer", True) and info.get("login"):
+        welcome_pack_button(info["login"], info["pw"], key=f"wp::{info['login']}")
     if info.get("snippet"):
         st.markdown("**Add this to Secrets** (no data store set up yet), then save:")
         st.code(info["snippet"], language="toml")
