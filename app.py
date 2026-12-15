@@ -1410,9 +1410,13 @@ def _bump_status():
     st.session_state["status_gen"] = st.session_state.get("status_gen", 0) + 1
 
 
-def _once(key, render):
-    """Show something (e.g. a new password) until the admin clicks Done."""
+def _once(key, render, only_for=None):
+    """Show something (e.g. a new password) until the admin clicks Done.
+    only_for: if given, only show it while that customer is selected; picking another customer clears it."""
     info = st.session_state.get(key)
+    if info and only_for is not None and info.get("login") != only_for:
+        st.session_state.pop(key, None)
+        info = None
     if info:
         render(info)
         if st.button("Done – I've copied this", key=f"done::{key}"):
@@ -2540,7 +2544,7 @@ def admin_view():
                         wave_panel(pick, t)
                     else:
                         st.caption("This customer is set in Secrets, so it's read-only here – use *Phone systems → Move everything from Secrets* to manage it in the app.")
-                _once("once_login", _login_card)
+                _once("once_login", _login_card, only_for=pick)
             for pid in ps:
                 mine = {dn_for(t.get("phonebook", s)).lower() for s, t in ts.items() if tenant_pbx(s) == pid}
                 orphans = [d for d in status[pid][1] if d not in PROTECTED_DNS and d.lower() not in mine]
