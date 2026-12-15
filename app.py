@@ -1554,7 +1554,19 @@ def zoho_send_panel(login: str, pw: str, desk, key: str):
                     zc.send_mail(to, b["name"], frm, c["name"] or c["email"], c["email"],
                                  f"Your {b['name']} shared phone book – login details", welcome_email_html(c, t, b, login, pw), [fid],
                                  org_email=oe)
-                st.success(f"Welcome pack emailed to {c['email']} from {frm}.")
+                # log it on the Account too (no password in the note)
+                try:
+                    who = st.session_state.get("who", "admin")
+                    zc.add_note(pick, f"{b['name']} phone book – welcome pack emailed",
+                                f"Welcome pack emailed {time.strftime('%d/%m/%Y %H:%M')} by {who}\n"
+                                f"To: {c['name']} <{c['email']}>\nFrom: {frm}\n"
+                                f"Web address: {login_link(b.get('key', 'sycomms'))}\nUsername: {login}\n"
+                                "Password: in the emailed welcome pack (not stored in this note).\n"
+                                "The email itself is on the contact's Emails list.")
+                    logged = " Logged as a note on the Account."
+                except Exception as e:
+                    logged = f" (Email sent, but the Account note failed: {e})"
+                st.success(f"Welcome pack emailed to {c['email']} from {frm}.{logged}")
             except Exception as e:
                 st.error(f"Couldn't send the email: {e}")
 
