@@ -26,7 +26,7 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "5.9 (Zoho org email)"
+VERSION = "5.10 (Zoho email note)"
 BASE_DN = "dc=pbx,dc=com"
 PROTECTED_DNS = {f"ou=pbx,{BASE_DN}"}  # the built-in extensions phonebook – never touch
 
