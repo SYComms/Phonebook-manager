@@ -1442,6 +1442,24 @@ def get_zoho():
     return _make_zoho(z["client_id"], z["client_secret"], z["refresh_token"], z.get("dc", "eu"), VERSION)
 
 
+
+ZOHO_FROM = {"sycomms": "support@sycomms.co.uk", "syplus": "support@sycomms.co.uk",
+             "swcomms": "support@southwalestelecoms.co.uk"}
+
+
+def welcome_email_html(contact, t, b, login, pw):
+    e = lambda v: html_lib.escape(str(v or ""))
+    first = contact.get("first") or "there"
+    link = login_link(b.get("key", "sycomms"))
+    return (f"<p>Hi {e(first)},</p>"
+            f"<p>Your shared phone book for <b>{e(t.get('name', login))}</b> is ready. It's one contact list for your whole team: "
+            "anything you add appears in the Wave app and on your desk phones.</p>"
+            f"<p><b>Web address:</b> <a href=\"{e(link)}\">{e(link)}</a><br/><b>Username:</b> {e(login)}<br/><b>Password:</b> {e(pw)}</p>"
+            "<p>Sign in, upload a spreadsheet or edit your contacts online, check the changes and press <b>Publish</b>. "
+            "The attached welcome pack has the full details.</p>"
+            f"<p>Any questions, just reply or call us on {e(b.get('phone', ''))}.</p>"
+            f"<p>Kind regards,<br/>{e(b.get('name', 'SY Comms'))} Support</p>")
+
 def zoho_send_panel(login: str, pw: str, desk, key: str):
     """Add a note + the welcome pack PDF to the customer's Zoho CRM Account."""
     zc = get_zoho()
@@ -1489,6 +1507,37 @@ def zoho_send_panel(login: str, pw: str, desk, key: str):
                 st.success(f"Added to Zoho: note + welcome pack on {name}.")
             except Exception as e:
                 st.error(f"Couldn't add it to Zoho: {e}")
+
+        # ---- email the welcome pack to a contact on the Account (sent and logged by Zoho)
+        st.markdown("**Email it to the customer**")
+        try:
+            contacts = zc.account_contacts(pick)
+        except Exception as e:
+            contacts = []
+            st.caption(f"⚠ {e}")
+        if not contacts:
+            st.caption("No contacts with an email address on this Account in Zoho.")
+            return
+        cids = [c["id"] for c in contacts]
+        to = st.selectbox("Send to", cids, key=f"{key}::zto",
+                          format_func=lambda i: next(f"{c['name']} <{c['email']}>" + (f" · {c['title']}" if c["title"] else "")
+                                                     for c in contacts if c["id"] == i))
+        b = brand_of(login)
+        frm = ZOHO_FROM.get(b.get("key"), ZOHO_FROM["sycomms"])
+        st.caption(f"From {frm} · the welcome pack (with their password) is attached · a copy is kept in Zoho on the contact.")
+        if st.button("Email welcome pack", type="primary", key=f"{key}::zmail"):
+            c = next(c for c in contacts if c["id"] == to)
+            try:
+                with st.spinner("Sending…"):
+                    pdf = welcome.build_pdf(company=t.get("name", login), brand=b, login=login, password=pw,
+                                            link=login_link(b.get("key", "sycomms")), desk_rows=desk, wave=True)
+                    fname = f"Welcome pack - {re.sub(r'[^A-Za-z0-9 ._-]', '', t.get('name', login)).strip() or login}.pdf"
+                    fid = zc.upload_file(fname, pdf)
+                    zc.send_mail(to, b["name"], frm, c["name"] or c["email"], c["email"],
+                                 f"Your {b['name']} shared phone book – login details", welcome_email_html(c, t, b, login, pw), [fid])
+                st.success(f"Welcome pack emailed to {c['email']} from {frm}.")
+            except Exception as e:
+                st.error(f"Couldn't send the email: {e}")
 
 
 def zoho_tab():
