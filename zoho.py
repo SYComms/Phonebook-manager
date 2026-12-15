@@ -4,7 +4,8 @@ import time
 import requests
 
 SCOPE = ("ZohoCRM.modules.accounts.READ,ZohoCRM.modules.contacts.READ,ZohoCRM.modules.notes.ALL,"
-         "ZohoCRM.modules.attachments.ALL,ZohoCRM.send_mail.all.CREATE,ZohoCRM.Files.CREATE")
+         "ZohoCRM.modules.attachments.ALL,ZohoCRM.send_mail.all.CREATE,ZohoCRM.Files.CREATE,"
+         "ZohoCRM.settings.emails.READ")
 DC = {"eu": ("https://accounts.zoho.eu", "https://www.zohoapis.eu"),
       "com": ("https://accounts.zoho.com", "https://www.zohoapis.com"),
       "uk": ("https://accounts.zoho.uk", "https://www.zohoapis.uk")}
@@ -94,6 +95,14 @@ class ZohoCRM:
         return [{"id": c["id"], "name": c.get("Full_Name") or "", "first": c.get("First_Name") or "",
                  "email": c.get("Email") or "", "title": c.get("Title") or ""}
                 for c in r.json().get("data", []) if c.get("Email")]
+
+    def from_addresses(self):
+        """The 'from' addresses Zoho allows this login to send from (exact spelling matters)."""
+        r = self.http.get(f"{self.api}/crm/v6/settings/emails/actions/from_addresses", headers=self._h(), timeout=20)
+        if r.status_code != 200:
+            raise ZohoError(_scope_hint(r, "Couldn't read the allowed 'from' addresses"))
+        return [{"email": a.get("email", ""), "name": a.get("user_name") or "", "type": a.get("type") or ""}
+                for a in r.json().get("from_addresses", []) if a.get("email")]
 
     def upload_file(self, filename, data, mime="application/pdf"):
         r = self.http.post(f"{self.api}/crm/v6/files", headers=self._h(), timeout=60, files={"file": (filename, data, mime)})
