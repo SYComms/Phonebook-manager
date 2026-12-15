@@ -101,7 +101,7 @@ class ZohoCRM:
         r = self.http.get(f"{self.api}/crm/v6/settings/emails/actions/from_addresses", headers=self._h(), timeout=20)
         if r.status_code != 200:
             raise ZohoError(_scope_hint(r, "Couldn't read the allowed 'from' addresses"))
-        return [{"email": a.get("email", ""), "name": a.get("user_name") or "", "type": a.get("type") or ""}
+        return [{"email": a.get("email", ""), "name": a.get("user_name") or "", "type": (a.get("type") or "").lower()}
                 for a in r.json().get("from_addresses", []) if a.get("email")]
 
     def upload_file(self, filename, data, mime="application/pdf"):
@@ -112,17 +112,27 @@ class ZohoCRM:
             raise ZohoError(_scope_hint(r, "Couldn't upload the welcome pack for the email"))
         return d["details"]["id"]
 
-    def send_mail(self, contact_id, from_name, from_email, to_name, to_email, subject, html, file_ids=()):
-        body = {"data": [{"from": {"user_name": from_name, "email": from_email},
-                          "to": [{"user_name": to_name, "email": to_email}],
-                          "subject": subject, "content": html, "mail_format": "html",
-                          "attachments": [{"id": i} for i in file_ids]}]}
-        r = self.http.post(f"{self.api}/crm/v6/Contacts/{contact_id}/actions/send_mail", headers=self._h(), timeout=30, json=body)
-        j = r.json() if r.content else {}
-        d = (j.get("data") or [{}])[0]
-        if r.status_code not in (200, 201) or d.get("code") != "SUCCESS":
-            raise ZohoError(_scope_hint(r, f"Email not sent: {d.get('message') or ''}"))
-        return True
+    def send_mail(self, contact_id, from_name, from_email, to_name, to_email, subject, html, file_ids=(), org_email=None):
+        """Send via Zoho. Shared addresses (support@) need org_email=true; personal ones false.
+        If we don't know, try org_email first, then the other way round."""
+        tries = [org_email] if org_email is not None else [True, False]
+        last = None
+        for oe in tries:
+            body = {"data": [{"from": {"user_name": from_name, "email": from_email},
+                              "to": [{"user_name": to_name, "email": to_email}],
+                              "subject": subject, "content": html, "mail_format": "html",
+                              "org_email": bool(oe),
+                              "attachments": [{"id": i} for i in file_ids]}]}
+            r = self.http.post(f"{self.api}/crm/v6/Contacts/{contact_id}/actions/send_mail", headers=self._h(), timeout=30, json=body)
+            j = r.json() if r.content else {}
+            d = (j.get("data") or [{}])[0]
+            if r.status_code in (200, 201) and d.get("code") == "SUCCESS":
+                return True
+            last = (r, d)
+            if d.get("code") != "INVALID_DATA":
+                break
+        r, d = last
+        raise ZohoError(_scope_hint(r, f"Email not sent: {d.get('message') or ''}"))
 
 
 def _scope_hint(r, msg):
