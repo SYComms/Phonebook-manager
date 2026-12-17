@@ -1473,21 +1473,32 @@ def phone_keys_panel(slug: str, key: str):
     sel = st.selectbox("Phone", sorted(phones), key=f"pksel::{key}",
                        format_func=lambda m: f"{phones[m].get('name', m)} · {'Grandstream' if phones[m]['brand'] == 'grandstream' else 'Yealink'} · {m}")
     ph = phones[sel]
-    dept_id = t.get("wave_dept_id")
-    if not dept_id:
-        # old-method customers (no Wave department linked): let the admin say where their extensions are
+    client = get_client(tenant_pbx(slug))
+    dept_id, exts, why = t.get("wave_dept_id"), [], ""
+    try:
+        depts = sorted(client.list_departments(), key=lambda d: (d["id"] == 1, d["name"].lower()))
+    except Exception as e:
+        depts, why = [], f"Couldn't read the departments on the phone system: {e}"
+    if depts:
+        ids = [d["id"] for d in depts]
+        dflt = ids.index(int(dept_id)) if dept_id and int(dept_id) in ids else 0
+        dept_id = st.selectbox("Take their extensions from department", ids, index=dflt, key=f"pkdept::{key}",
+                               format_func=lambda i: next((f"Top level – {d['name']}" if d["id"] == 1 else d["name"]) + f" ({d['users']} ext)"
+                                                          for d in depts if d["id"] == i),
+                               help="Normally the customer's own department. Fill uses the extensions in it.")
+    if dept_id and not why:
         try:
-            depts = sorted(get_client(tenant_pbx(slug)).list_departments(), key=lambda d: (d["id"] == 1, d["name"].lower()))
-        except Exception:
-            depts = []
-        if depts:
-            dept_id = st.selectbox("Take their extensions from department", [d["id"] for d in depts], key=f"pkdept::{key}",
-                                   format_func=lambda i: next((f"Top level – {d['name']}" if d["id"] == 1 else d["name"]) + f" ({d['users']} ext)"
-                                                              for d in depts if d["id"] == i),
-                                   help="This customer isn't linked to a Wave department yet, so pick the one their extensions are in.")
-    exts = _dept_extensions(slug, dept_id)
+            users = client.list_extension_users()
+            exts = sorted([u for u in users if u["department_id"] == int(dept_id)], key=lambda u: u["extension"])
+            if not exts:
+                why = (f"No extensions found in that department (the phone system listed {len(users)} extensions in total"
+                       + (f", in departments {sorted({u['department_id'] for u in users})}" if users else "") + ").")
+        except Exception as e:
+            why = f"Couldn't read the extensions on the phone system: {e}"
     own = st.text_input("This phone's own extension (left out of Fill)", value=ph.get("own", ""), key=f"pkown::{key}::{sel}",
                         placeholder="e.g. 2020")
+    if why:
+        st.caption(f"⚠ {why}")
     if exts:
         st.caption("Their extensions: " + " · ".join(f"**{u['extension']}** {u['name']}" for u in exts))
     st.caption("Key 1 = the phone's own line (left exactly as GDMS / the account set it). Keys 2 onwards = the ones below.")
