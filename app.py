@@ -1416,13 +1416,13 @@ def _prov_write(slug: str, mac: str, phone: dict):
                          f"Phone settings for {slug} {mac}")
 
 
-def _dept_extensions(slug: str) -> list[dict]:
+def _dept_extensions(slug: str, dept_id=None) -> list[dict]:
     t = tenants().get(slug, {})
     try:
         users = get_client(tenant_pbx(slug)).list_extension_users()
     except Exception:
         return []
-    did = int(t.get("wave_dept_id") or 0)
+    did = int(dept_id or t.get("wave_dept_id") or 0)
     return sorted([u for u in users if did and u["department_id"] == did], key=lambda u: u["extension"])
 
 
@@ -1473,7 +1473,21 @@ def phone_keys_panel(slug: str, key: str):
     sel = st.selectbox("Phone", sorted(phones), key=f"pksel::{key}",
                        format_func=lambda m: f"{phones[m].get('name', m)} · {'Grandstream' if phones[m]['brand'] == 'grandstream' else 'Yealink'} · {m}")
     ph = phones[sel]
-    exts = _dept_extensions(slug)
+    dept_id = t.get("wave_dept_id")
+    if not dept_id:
+        # old-method customers (no Wave department linked): let the admin say where their extensions are
+        try:
+            depts = sorted(get_client(tenant_pbx(slug)).list_departments(), key=lambda d: (d["id"] == 1, d["name"].lower()))
+        except Exception:
+            depts = []
+        if depts:
+            dept_id = st.selectbox("Take their extensions from department", [d["id"] for d in depts], key=f"pkdept::{key}",
+                                   format_func=lambda i: next((f"Top level – {d['name']}" if d["id"] == 1 else d["name"]) + f" ({d['users']} ext)"
+                                                              for d in depts if d["id"] == i),
+                                   help="This customer isn't linked to a Wave department yet, so pick the one their extensions are in.")
+    exts = _dept_extensions(slug, dept_id)
+    own = st.text_input("This phone's own extension (left out of Fill)", value=ph.get("own", ""), key=f"pkown::{key}::{sel}",
+                        placeholder="e.g. 2020")
     if exts:
         st.caption("Their extensions: " + " · ".join(f"**{u['extension']}** {u['name']}" for u in exts))
     st.caption("Key 1 = the phone's own line (left exactly as GDMS / the account set it). Keys 2 onwards = the ones below.")
@@ -1493,7 +1507,7 @@ def phone_keys_panel(slug: str, key: str):
         if st.button("Save keys", type="primary", key=f"pksave::{key}", **FULL_WIDTH):
             keys = [{"key": int(r["key"]), "type": r["type"] or "None", "value": str(r["value"] or "").strip(),
                      "label": str(r["label"] or "").strip()} for r in edited.to_dict("records") if pd.notna(r["key"])]
-            ph2 = {**ph, "keys": keys}
+            ph2 = {**ph, "keys": keys, "own": own.strip()}
             try:
                 save(lambda d_: d_["tenants"][slug]["prov"].update({sel: ph2}), f"Keys for {slug} {sel}")
                 _prov_write(slug, sel, ph2)
@@ -1505,9 +1519,10 @@ def phone_keys_panel(slug: str, key: str):
     with c2:
         if st.button("Fill with all their extensions", key=f"pkfill::{key}", disabled=not exts, **FULL_WIDTH,
                      help="BLF keys for every extension in their department, from key 2"):
+            pick = [u for u in exts if u["extension"] != own.strip()]
             keys = [{"key": i + 2, "type": "BLF", "value": u["extension"], "label": (u["name"] or u["extension"])[:32]}
-                    for i, u in enumerate(exts)]
-            save(lambda d_: d_["tenants"][slug]["prov"][sel].update(keys=keys), f"Keys for {slug} {sel} (all extensions)")
+                    for i, u in enumerate(pick)]
+            save(lambda d_: d_["tenants"][slug]["prov"][sel].update(keys=keys, own=own.strip()), f"Keys for {slug} {sel} (all extensions)")
             st.session_state.pop(f"pked::{key}::{sel}", None)
             st.session_state[f"pkmsg::{slug}"] = (True, "Filled in – check them, then press Save keys.")
             st.rerun()
