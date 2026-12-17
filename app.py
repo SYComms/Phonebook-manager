@@ -1394,6 +1394,10 @@ def phone_download_panel(slug: str, key: str):
     if show != bool(t.get("xml_show")):
         save(lambda d: d["tenants"][slug].update(xml_show=show), f"Customer can see desk-phone settings: {slug} = {show}")
         st.rerun()
+    n_ph = len(t.get("prov") or {})
+    risky = st.checkbox(f"Unlock New password / Turn off – every phone using this login stops updating until it's re-entered"
+                        + (f" ({n_ph} phone(s) are set up for keys, plus their GDMS template)" if n_ph else ""),
+                        key=f"pfrisk::{key}")
     c1, c2, c3 = st.columns(3)
     with c1:
         if st.button("Update their file now", key=f"pfup::{key}", **FULL_WIDTH):
@@ -1404,12 +1408,14 @@ def phone_download_panel(slug: str, key: str):
                 st.session_state[f"pfmsg::{slug}"] = f"Couldn't update the file: {e}"
             st.rerun()
     with c2:
-        if st.button("New password", key=f"pfpw::{key}", help="Old password stops working – update the phones", **FULL_WIDTH):
+        if st.button("New password", key=f"pfpw::{key}", disabled=not risky, help="Old password stops working on every phone – "
+                     "re-enter it on each phone (or the GDMS template). Only if the password has leaked.", **FULL_WIDTH):
             set_phone_login(slug, True)
-            st.session_state[f"pfmsg::{slug}"] = "New password set – update it on their phones."
+            st.session_state[f"pfmsg::{slug}"] = ("New password set – re-enter it on every phone "
+                                                  + ("and in their GDMS template." if n_ph else "(Phonebook settings)."))
             st.rerun()
     with c3:
-        if st.button("Turn off", key=f"pfoff::{key}", **FULL_WIDTH):
+        if st.button("Turn off", key=f"pfoff::{key}", disabled=not risky, **FULL_WIDTH):
             set_phone_login(slug, False)
             st.rerun()
 
