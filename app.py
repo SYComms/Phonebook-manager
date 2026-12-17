@@ -26,10 +26,11 @@ import store as _store_mod
 import wave as _wave_mod
 import welcome as _welcome_mod
 import zoho as _zoho_mod
+import provision as _prov_mod
 
 # Streamlit Cloud re-runs app.py after a GitHub push but can keep OLD copies of these helper files in memory.
 # Reloading them every run (cheap) means a push always takes full effect – no reboot needed.
-for _m in (_ucm_mod, _pb_mod, _store_mod, _wave_mod, _welcome_mod, _zoho_mod):
+for _m in (_ucm_mod, _pb_mod, _store_mod, _wave_mod, _welcome_mod, _zoho_mod, _prov_mod):
     importlib.reload(_m)
 
 import phonebook as pb
@@ -37,6 +38,7 @@ from store import GitHubStore, LocalStore, StoreError, new_key
 import wave as wv
 import welcome
 import zoho
+import provision as prov
 from ucm import BASE_DN, PROTECTED_DNS, VERSION, MockUCM, UCMClient, UCMError, dn_for
 
 st.set_page_config(page_title="Phone Book Manager", page_icon="📇", layout="wide")
@@ -1404,6 +1406,141 @@ def phone_download_panel(slug: str, key: str):
         if st.button("Turn off", key=f"pfoff::{key}", **FULL_WIDTH):
             set_phone_login(slug, False)
             st.rerun()
+
+
+# ============================================================ Phone keys / push settings to phones (test)
+def _prov_write(slug: str, mac: str, phone: dict):
+    t = tenants().get(slug, {})
+    host = _phone_host(phone_files_url())
+    get_store().put_file(prov.file_path(slug, mac, phone["brand"]), prov.build(slug, mac, phone, host, t.get("name", slug)),
+                         f"Phone settings for {slug} {mac}")
+
+
+def _dept_extensions(slug: str) -> list[dict]:
+    t = tenants().get(slug, {})
+    try:
+        users = get_client(tenant_pbx(slug)).list_extension_users()
+    except Exception:
+        return []
+    did = int(t.get("wave_dept_id") or 0)
+    return sorted([u for u in users if did and u["department_id"] == did], key=lambda u: u["extension"])
+
+
+def phone_keys_panel(slug: str, key: str):
+    """Admin (test): keys + phone book settings that each phone fetches by itself from the download service."""
+    t = tenants().get(slug, {})
+    stor = get_store()
+    st.caption("Point a phone at the download service **once**; after that it fetches its own keys and phone book settings "
+               "on reboot and every 2 hours. Only keys and phone book settings are sent – never the phone's account details. "
+               "Keys changed by hand on the phone are overwritten at its next check.")
+    if not (stor and phone_files_url() and t.get("xml_on") and t.get("_src") == "store"):
+        st.info("Turn on desk-phone downloads for this customer first (above) – the phones use the same login.")
+        return
+    phones = dict(t.get("prov") or {})
+    if st.session_state.get(f"pkmsg::{slug}"):
+        ok_, m_ = st.session_state.pop(f"pkmsg::{slug}")
+        (st.success if ok_ else st.error)(m_)
+
+    with st.form(f"pkadd::{key}", border=False):
+        a, b, c, d = st.columns([2, 2, 2, 1])
+        with a:
+            mac = st.text_input("MAC address", placeholder="00:0B:82:12:34:56 (on the sticker)")
+        with b:
+            brand = st.selectbox("Make", ["grandstream", "yealink"], format_func={"grandstream": "Grandstream GRP", "yealink": "Yealink"}.get)
+        with c:
+            pname = st.text_input("Name / where", placeholder="Reception – ext 201")
+        with d:
+            go = st.form_submit_button("Add phone")
+    if go:
+        m = prov.clean_mac(mac)
+        if not m:
+            st.error("That MAC address doesn't look right – it's 12 letters/numbers, e.g. 000B82123456.")
+        elif m in phones:
+            st.error("That phone is already added.")
+        else:
+            ph = {"brand": brand, "name": pname.strip() or m, "keys": []}
+            try:
+                save(lambda d_: d_["tenants"][slug].setdefault("prov", {}).update({m: ph}), f"Add phone {m} for {slug}")
+                _prov_write(slug, m, ph)
+                st.session_state[f"pkmsg::{slug}"] = (True, f"Added {ph['name']}. Set its keys below, then point the phone at the service.")
+            except Exception as e:
+                st.session_state[f"pkmsg::{slug}"] = (False, f"Couldn't add the phone: {e}")
+            st.rerun()
+    if not phones:
+        st.caption("No phones added yet.")
+        return
+
+    sel = st.selectbox("Phone", sorted(phones), key=f"pksel::{key}",
+                       format_func=lambda m: f"{phones[m].get('name', m)} · {'Grandstream' if phones[m]['brand'] == 'grandstream' else 'Yealink'} · {m}")
+    ph = phones[sel]
+    exts = _dept_extensions(slug)
+    if exts:
+        st.caption("Their extensions: " + " · ".join(f"**{u['extension']}** {u['name']}" for u in exts))
+    st.caption("Key 1 = the phone's own line (left exactly as GDMS / the account set it). Keys 2 onwards = the ones below.")
+    rows = ph.get("keys") or [{"key": n, "type": "BLF", "value": "", "label": ""} for n in range(2, 8)]
+    df = pd.DataFrame(rows, columns=["key", "type", "value", "label"])
+    edited = st.data_editor(df, num_rows="dynamic", hide_index=True, key=f"pked::{key}::{sel}",
+                            column_config={
+                                "key": st.column_config.NumberColumn("Key no.", min_value=2, max_value=48, step=1,
+                                                                     help="Key 1 is always the phone's own line and is left alone – BLF keys start at 2"),
+                                "type": st.column_config.SelectboxColumn("Type", options=prov.KEY_TYPES, required=True,
+                                                                         default="BLF"),
+                                "value": st.column_config.TextColumn("Extension / number"),
+                                "label": st.column_config.TextColumn("Label on screen", max_chars=32)},
+                            **FULL_WIDTH)
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        if st.button("Save keys", type="primary", key=f"pksave::{key}", **FULL_WIDTH):
+            keys = [{"key": int(r["key"]), "type": r["type"] or "None", "value": str(r["value"] or "").strip(),
+                     "label": str(r["label"] or "").strip()} for r in edited.to_dict("records") if pd.notna(r["key"])]
+            ph2 = {**ph, "keys": keys}
+            try:
+                save(lambda d_: d_["tenants"][slug]["prov"].update({sel: ph2}), f"Keys for {slug} {sel}")
+                _prov_write(slug, sel, ph2)
+                st.session_state.pop(f"pked::{key}::{sel}", None)
+                st.session_state[f"pkmsg::{slug}"] = (True, "Saved – the phone picks it up at its next check, or reboot it to see it now.")
+            except Exception as e:
+                st.session_state[f"pkmsg::{slug}"] = (False, f"Couldn't save: {e}")
+            st.rerun()
+    with c2:
+        if st.button("Fill with all their extensions", key=f"pkfill::{key}", disabled=not exts, **FULL_WIDTH,
+                     help="BLF keys for every extension in their department, from key 2"):
+            keys = [{"key": i + 2, "type": "BLF", "value": u["extension"], "label": (u["name"] or u["extension"])[:32]}
+                    for i, u in enumerate(exts)]
+            save(lambda d_: d_["tenants"][slug]["prov"][sel].update(keys=keys), f"Keys for {slug} {sel} (all extensions)")
+            st.session_state.pop(f"pked::{key}::{sel}", None)
+            st.session_state[f"pkmsg::{slug}"] = (True, "Filled in – check them, then press Save keys.")
+            st.rerun()
+    with c3:
+        others = [m for m in phones if m != sel]
+        if st.button(f"Copy these keys to the other {len(others)} phone(s)", key=f"pkcopy::{key}", disabled=not others, **FULL_WIDTH):
+            keys = ph.get("keys") or []
+            try:
+                for m in others:
+                    p2 = {**phones[m], "keys": keys}
+                    save(lambda d_, m=m, p2=p2: d_["tenants"][slug]["prov"].update({m: p2}), f"Copy keys to {slug} {m}")
+                    _prov_write(slug, m, p2)
+                st.session_state[f"pkmsg::{slug}"] = (True, f"Copied the saved keys to {len(others)} phone(s).")
+            except Exception as e:
+                st.session_state[f"pkmsg::{slug}"] = (False, f"Couldn't copy: {e}")
+            st.rerun()
+    with c4:
+        if st.button("Remove this phone", key=f"pkdel::{key}", **FULL_WIDTH):
+            save(lambda d_: d_["tenants"][slug]["prov"].pop(sel, None), f"Remove phone {sel} from {slug}")
+            stor.delete_file(prov.file_path(slug, sel, ph["brand"]), f"Remove phone settings {slug} {sel}")
+            st.rerun()
+
+    try:
+        pw = stor.crypto.dec(t.get("xml_pw", ""))
+    except Exception:
+        pw = "(press New password above)"
+    with st.expander("Point this phone at the service (once)", expanded=not ph.get("keys")):
+        settings_table(prov.setup_rows(slug, ph["brand"], _phone_host(phone_files_url()), pw))
+        st.caption("Before changing it, note what's already in that box – if the phone is provisioned by something else, "
+                   "you can put it back.")
+    with st.expander("Show the settings file this phone gets"):
+        st.code(prov.build(slug, sel, ph, _phone_host(phone_files_url()), t.get("name", slug)).replace(prov.PASSWORD, "••••••"),
+                language="xml" if ph["brand"] == "grandstream" else "ini")
 
 
 def _bump_status():
@@ -2829,6 +2966,8 @@ def admin_view():
                     st.warning("This customer still uses an old LDAP phone book. Convert them on the Customers tab "
                                "(pick them → **Convert to Wave + desk-phone downloads**).")
                 phone_download_panel(pick_p, key=f"dp::{pick_p}")
+                with st.expander("Phone keys (BLF) – pushed to the phones  ·  TEST", expanded=False):
+                    phone_keys_panel(pick_p, key=f"pk::{pick_p}")
                 if not ts[pick_p].get("wave_only"):
                     with st.expander("Old LDAP phone settings (until their phones are moved over)"):
                         phone_setup_panel(pick_p, admin=True, key=f"ps::{pick_p}")
