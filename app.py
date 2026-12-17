@@ -780,6 +780,12 @@ def tenant_view(slug: str, as_admin=False):
             st.caption("Your contacts appear in the Wave app automatically. Your desk phones are set up by "
                        f"{brand_of(slug)['name']} support – {support_line(brand_of(slug))}.")
 
+    # ---------------------------------------------------- 05 phone keys (only when admin allows it)
+    if not as_admin and t.get("keys_self") and t.get("prov"):
+        with st.container(key="card-keys"):
+            section_header("05", "Your phone keys", "The BLF / speed-dial buttons on your desk phones")
+            phone_keys_panel(slug, key=f"ck::{slug}", customer=True)
+
     # hero last so the stepper reflects this run
     steps = [("Prepare", "done" if pending or result else "active"),
              ("Review", "done" if result and not pending else ("active" if pending else "")),
@@ -1426,22 +1432,41 @@ def _dept_extensions(slug: str, dept_id=None) -> list[dict]:
     return sorted([u for u in users if did and u["department_id"] == did], key=lambda u: u["extension"])
 
 
-def phone_keys_panel(slug: str, key: str):
-    """Admin (test): keys + phone book settings that each phone fetches by itself from the download service."""
+def phone_keys_panel(slug: str, key: str, customer: bool = False):
+    """Keys + phone book settings that each phone fetches by itself from the download service.
+    Admin: add/remove phones, set-up details, any department. Customer: only change keys on phones already added,
+    and BLF keys only for their own extensions."""
     t = tenants().get(slug, {})
     stor = get_store()
-    st.caption("Point a phone at the download service **once**; after that it fetches its own keys and phone book settings "
-               "on reboot and every 2 hours. Only keys and phone book settings are sent – never the phone's account details. "
-               "Keys changed by hand on the phone are overwritten at its next check.")
+    if customer:
+        st.caption("Choose what the buttons next to your desk phone's screen do. Key 1 is your own line. Your phones pick up "
+                   "changes within about 2 hours – or restart a phone to see them straight away.")
+    else:
+        st.caption("Point a phone at the download service **once**; after that it fetches its own keys and phone book settings "
+                   "on reboot and every 2 hours. Only keys and phone book settings are sent – never the phone's account details. "
+                   "Keys changed by hand on the phone are overwritten at its next check.")
     if not (stor and phone_files_url() and t.get("xml_on") and t.get("_src") == "store"):
-        st.info("Turn on desk-phone downloads for this customer first (above) – the phones use the same login.")
+        if not customer:
+            st.info("Turn on desk-phone downloads for this customer first (above) – the phones use the same login.")
         return
     phones = dict(t.get("prov") or {})
     if st.session_state.get(f"pkmsg::{slug}"):
         ok_, m_ = st.session_state.pop(f"pkmsg::{slug}")
         (st.success if ok_ else st.error)(m_)
-
-    with st.form(f"pkadd::{key}", border=False):
+    if customer:
+        if not phones:
+            st.caption(f"No phones set up yet – {brand_of(slug)['name']} support will add them.")
+            return
+        go = False
+    else:
+        selfedit = st.toggle("Let the customer edit their phone keys (in their portal)", value=bool(t.get("keys_self")),
+                             key=f"pkself::{key}", help="They can change, relabel and remove keys on phones you've added – "
+                                                         "BLF keys only for their own extensions. Adding phones stays with you.")
+        if selfedit != bool(t.get("keys_self")):
+            save(lambda d_: d_["tenants"][slug].update(keys_self=selfedit), f"Customer can edit phone keys: {slug} = {selfedit}")
+            st.rerun()
+    if not customer:
+      with st.form(f"pkadd::{key}", border=False):
         a, b, c, d = st.columns([2, 2, 2, 1])
         with a:
             mac = st.text_input("MAC address", placeholder="00:0B:82:12:34:56 (on the sticker)")
@@ -1471,14 +1496,19 @@ def phone_keys_panel(slug: str, key: str):
         return
 
     sel = st.selectbox("Phone", sorted(phones), key=f"pksel::{key}",
-                       format_func=lambda m: f"{phones[m].get('name', m)} · {'Grandstream' if phones[m]['brand'] == 'grandstream' else 'Yealink'} · {m}")
+                       format_func=(lambda m: phones[m].get("name", m)) if customer else
+                       (lambda m: f"{phones[m].get('name', m)} · {'Grandstream' if phones[m]['brand'] == 'grandstream' else 'Yealink'} · {m}"))
     ph = phones[sel]
     client = get_client(tenant_pbx(slug))
     dept_id, exts, why = t.get("wave_dept_id"), [], ""
-    try:
-        depts = sorted(client.list_departments(), key=lambda d: (d["id"] == 1, d["name"].lower()))
-    except Exception as e:
-        depts, why = [], f"Couldn't read the departments on the phone system: {e}"
+    depts = []
+    if not customer:
+        try:
+            depts = sorted(client.list_departments(), key=lambda d: (d["id"] == 1, d["name"].lower()))
+        except Exception as e:
+            depts, why = [], f"Couldn't read the departments on the phone system: {e}"
+    elif not dept_id:
+        why = "customer-no-dept"
     if depts:
         ids = [d["id"] for d in depts]
         dflt = ids.index(int(dept_id)) if dept_id and int(dept_id) in ids else 0
@@ -1495,13 +1525,17 @@ def phone_keys_panel(slug: str, key: str):
                        + (f", in departments {sorted({u['department_id'] for u in users})}" if users else "") + ").")
         except Exception as e:
             why = f"Couldn't read the extensions on the phone system: {e}"
-    own = st.text_input("This phone's own extension (left out of Fill)", value=ph.get("own", ""), key=f"pkown::{key}::{sel}",
-                        placeholder="e.g. 2020")
-    if why:
+    if customer:
+        own = ph.get("own", "")
+    else:
+        own = st.text_input("This phone's own extension (left out of Fill)", value=ph.get("own", ""), key=f"pkown::{key}::{sel}",
+                            placeholder="e.g. 2020")
+    if why and not customer:
         st.caption(f"⚠ {why}")
     if exts:
-        st.caption("Their extensions: " + " · ".join(f"**{u['extension']}** {u['name']}" for u in exts))
-    st.caption("Key 1 = the phone's own line (left exactly as GDMS / the account set it). Keys 2 onwards = the ones below.")
+        st.caption(("Your extensions: " if customer else "Their extensions: ") + " · ".join(f"**{u['extension']}** {u['name']}" for u in exts))
+    if not customer:
+        st.caption("Key 1 = the phone's own line (left exactly as GDMS / the account set it). Keys 2 onwards = the ones below.")
     rows = ph.get("keys") or [{"key": n, "type": "BLF", "value": "", "label": ""} for n in range(2, 8)]
     df = pd.DataFrame(rows, columns=["key", "type", "value", "label"])
     edited = st.data_editor(df, num_rows="dynamic", hide_index=True, key=f"pked::{key}::{sel}",
@@ -1514,11 +1548,19 @@ def phone_keys_panel(slug: str, key: str):
                                 "label": st.column_config.TextColumn("Label on screen", max_chars=32)},
                             **FULL_WIDTH)
     c1, c2, c3, c4 = st.columns(4)
+    if customer and not exts:
+        st.caption(f"Ask {brand_of(slug)['name']} support if your extensions don't show here.")
     with c1:
         if st.button("Save keys", type="primary", key=f"pksave::{key}", **FULL_WIDTH):
             keys = [{"key": int(r["key"]), "type": r["type"] or "None", "value": str(r["value"] or "").strip(),
                      "label": str(r["label"] or "").strip()} for r in edited.to_dict("records") if pd.notna(r["key"])]
             ph2 = {**ph, "keys": keys, "own": own.strip()}
+            mine = {u["extension"] for u in exts}
+            bad = [k["value"] for k in keys if customer and k["type"] == "BLF" and k["value"] and k["value"] not in mine]
+            if bad:
+                st.session_state[f"pkmsg::{slug}"] = (False, f"BLF keys can only watch your own extensions – not {', '.join(bad)}. "
+                                                             "Use Speed dial for other numbers.")
+                st.rerun()
             try:
                 save(lambda d_: d_["tenants"][slug]["prov"].update({sel: ph2}), f"Keys for {slug} {sel}")
                 _prov_write(slug, sel, ph2)
@@ -1528,7 +1570,8 @@ def phone_keys_panel(slug: str, key: str):
                 st.session_state[f"pkmsg::{slug}"] = (False, f"Couldn't save: {e}")
             st.rerun()
     with c2:
-        if st.button("Fill with all their extensions", key=f"pkfill::{key}", disabled=not exts, **FULL_WIDTH,
+        if st.button("Fill with all your extensions" if customer else "Fill with all their extensions", key=f"pkfill::{key}",
+                     disabled=not exts, **FULL_WIDTH,
                      help="BLF keys for every extension in the department above, from key 2 – saved straight away"):
             pick = [u for u in exts if u["extension"] != own.strip()]
             keys = [{"key": i + 2, "type": "BLF", "value": u["extension"], "label": (u["name"] or u["extension"])[:32]}
@@ -1555,6 +1598,8 @@ def phone_keys_panel(slug: str, key: str):
             except Exception as e:
                 st.session_state[f"pkmsg::{slug}"] = (False, f"Couldn't copy: {e}")
             st.rerun()
+    if customer:
+        return
     with c4:
         if st.button("Remove this phone", key=f"pkdel::{key}", **FULL_WIDTH):
             save(lambda d_: d_["tenants"][slug]["prov"].pop(sel, None), f"Remove phone {sel} from {slug}")
