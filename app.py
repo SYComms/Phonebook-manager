@@ -1529,13 +1529,18 @@ def phone_keys_panel(slug: str, key: str):
             st.rerun()
     with c2:
         if st.button("Fill with all their extensions", key=f"pkfill::{key}", disabled=not exts, **FULL_WIDTH,
-                     help="BLF keys for every extension in their department, from key 2"):
+                     help="BLF keys for every extension in the department above, from key 2 – saved straight away"):
             pick = [u for u in exts if u["extension"] != own.strip()]
             keys = [{"key": i + 2, "type": "BLF", "value": u["extension"], "label": (u["name"] or u["extension"])[:32]}
                     for i, u in enumerate(pick)]
-            save(lambda d_: d_["tenants"][slug]["prov"][sel].update(keys=keys, own=own.strip()), f"Keys for {slug} {sel} (all extensions)")
+            ph2 = {**ph, "keys": keys, "own": own.strip()}
+            try:
+                save(lambda d_: d_["tenants"][slug]["prov"].update({sel: ph2}), f"Keys for {slug} {sel} (all extensions)")
+                _prov_write(slug, sel, ph2)
+                st.session_state[f"pkmsg::{slug}"] = (True, f"Filled and saved – {len(keys)} BLF keys. The phone picks them up at its next check, or reboot it now.")
+            except Exception as e:
+                st.session_state[f"pkmsg::{slug}"] = (False, f"Couldn't save: {e}")
             st.session_state.pop(f"pked::{key}::{sel}", None)
-            st.session_state[f"pkmsg::{slug}"] = (True, "Filled in – check them, then press Save keys.")
             st.rerun()
     with c3:
         others = [m for m in phones if m != sel]
