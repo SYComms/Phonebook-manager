@@ -97,6 +97,7 @@ def yealink(login: str, mac: str, phone: dict, host: str, company: str = "") -> 
         lines += [f"linekey.{pos}.type = {YL_TYPE[typ]}",
                   f"linekey.{pos}.line = 1",
                   f"linekey.{pos}.value = {val if typ != 'None' else ''}",
+                  f"linekey.{pos}.extension = {val if typ == 'BLF' else ''}",   # BLF pickup – keep in step with the value
                   f"linekey.{pos}.label = {label if typ != 'None' else ''}"]
     return "\n".join(lines) + "\n"
 
